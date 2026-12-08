@@ -1,0 +1,26 @@
+# Build & simulation artifacts
+build/
+config/local.mk
+*.vcd
+*.fst
+*.log
+*.elf
+*.bin
+*.hex
+*.o
+*.d
+*.so
+*.a
+*.dtb
+
+# Python & OS files
+__pycache__/
+*.pyc
+.DS_Store
+
+# External benchmark binaries & checkpoint archives
+checkpoints/
+workloads/
+*.gcpt
+*.gz
+*.zst

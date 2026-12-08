@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 260" width="960" height="260" role="img" aria-label="Vela-RV64 4-Wide Out-of-Order RV64GCBKHV_Zicond Research Processor">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070B19"/>
+      <stop offset="55%" stop-color="#0D1630"/>
+      <stop offset="100%" stop-color="#111C3D"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="22%" cy="48%" r="36%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.26"/>
+      <stop offset="60%" stop-color="#6366F1" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#070B19" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="84%" cy="22%" r="30%">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#070B19" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sail1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="sail2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="sail3" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+    <linearGradient id="sail4" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="titleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="65%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+    <linearGradient id="accentBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Card background -->
+  <rect x="2" y="2" width="956" height="256" rx="18" fill="url(#bg)" stroke="#1E2D52" stroke-width="1.5"/>
+  <rect x="2" y="2" width="956" height="256" rx="18" fill="url(#glow1)"/>
+  <rect x="2" y="2" width="956" height="256" rx="18" fill="url(#glow2)"/>
+
+  <!-- Subtle architectural grid lines -->
+  <g stroke="#1E293B" stroke-width="0.7" opacity="0.45">
+    <line x1="280" y1="22" x2="280" y2="238"/>
+    <line x1="48" y1="214" x2="912" y2="214"/>
+  </g>
+
+  <!-- Background starfield -->
+  <g fill="#E2E8F0">
+    <circle cx="52" cy="46" r="1.3" opacity="0.65"/>
+    <circle cx="96" cy="30" r="1.0" opacity="0.45"/>
+    <circle cx="238" cy="44" r="1.5" opacity="0.7"/>
+    <circle cx="256" cy="86" r="1.0" opacity="0.4"/>
+    <circle cx="48" cy="182" r="1.1" opacity="0.5"/>
+    <circle cx="882" cy="42" r="1.6" opacity="0.65"/>
+    <circle cx="914" cy="76" r="1.0" opacity="0.4"/>
+    <circle cx="842" cy="64" r="1.1" opacity="0.35"/>
+    <circle cx="904" cy="186" r="1.2" opacity="0.45"/>
+  </g>
+
+  <!-- Vela Constellation & 4-Wide Superscalar Sail Emblem -->
+  <g transform="translate(52, 34)">
+    <!-- Constellation reference lines -->
+    <polyline points="20,152 62,40 132,16 176,134 114,164 20,152"
+              fill="none" stroke="#38BDF8" stroke-width="1" stroke-dasharray="3 4" opacity="0.32"/>
+
+    <!-- 4 parallel superscalar sail ribbons (VELA_W = 4) -->
+    <path d="M 46 156 C 58 102, 82 54, 128 20 C 110 72, 98 116, 86 156 Z"
+          fill="url(#sail1)" opacity="0.92"/>
+    <path d="M 88 156 C 102 108, 118 68, 146 38 C 138 82, 132 122, 124 156 Z"
+          fill="url(#sail2)" opacity="0.92"/>
+    <path d="M 126 156 C 138 116, 150 86, 166 64 C 166 100, 164 130, 158 156 Z"
+          fill="url(#sail3)" opacity="0.92"/>
+    <path d="M 26 156 C 36 120, 50 86, 74 58 C 62 94, 54 128, 44 156 Z"
+          fill="url(#sail4)" opacity="0.72"/>
+
+    <!-- Horizon / pipeline keel arc -->
+    <path d="M 16 164 Q 102 182 188 156" fill="none" stroke="url(#accentBar)" stroke-width="3" stroke-linecap="round"/>
+    <path d="M 38 175 Q 104 188 168 170" fill="none" stroke="#38BDF8" stroke-width="1.3" stroke-linecap="round" opacity="0.45"/>
+
+    <!-- Bright constellation stars on sail vertices -->
+    <g>
+      <circle cx="128" cy="20" r="4.2" fill="#F8FAFC"/>
+      <circle cx="128" cy="20" r="8" fill="#38BDF8" opacity="0.28"/>
+      <circle cx="146" cy="38" r="3.1" fill="#E0F2FE"/>
+      <circle cx="74" cy="58" r="2.8" fill="#E0F2FE"/>
+      <circle cx="166" cy="64" r="2.8" fill="#C4B5FD"/>
+      <circle cx="26" cy="156" r="2.5" fill="#7DD3FC"/>
+      <circle cx="158" cy="156" r="2.8" fill="#A78BFA"/>
+    </g>
+  </g>
+
+  <!-- Right-side Typography & Feature Pills -->
+  <g transform="translate(310, 0)">
+    <text x="0" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="52" font-weight="800" letter-spacing="2.5" fill="url(#titleGrad)">VELA-RV64</text>
+
+    <rect x="2" y="110" width="128" height="3.5" rx="2" fill="url(#accentBar)"/>
+
+    <text x="0" y="142" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
+          font-size="18.5" font-weight="500" fill="#CBD5E1">4-Wide Out-of-Order RV64GCBKHV_Zicond Research Processor &amp; SoC</text>
+
+    <text x="0" y="168" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+          font-size="13" fill="#94A3B8">Open-Source SystemVerilog RTL  •  4W RVFI Lockstep  •  Linux 6.6 Ready  •  SPEC2006 / QEMU Harness</text>
+
+    <!-- Feature Pills -->
+    <g transform="translate(0, 186)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600">
+      <rect x="0" y="0" width="136" height="26" rx="13" fill="#0F2942" stroke="#38BDF8" stroke-opacity="0.55"/>
+      <text x="68" y="17" text-anchor="middle" fill="#7DD3FC">64KB 3-Stage BPU</text>
+
+      <rect x="148" y="0" width="140" height="26" rx="13" fill="#171E45" stroke="#818CF8" stroke-opacity="0.55"/>
+      <text x="218" y="17" text-anchor="middle" fill="#C7D2FE">DFG-RAT v2 Fusion</text>
+
+      <rect x="300" y="0" width="132" height="26" rx="13" fill="#0B2E36" stroke="#2DD4BF" stroke-opacity="0.55"/>
+      <text x="366" y="17" text-anchor="middle" fill="#5EEAD4">64KB True VIPT</text>
+
+      <rect x="444" y="0" width="144" height="26" rx="13" fill="#231942" stroke="#A78BFA" stroke-opacity="0.55"/>
+      <text x="516" y="17" text-anchor="middle" fill="#DDD6FE">RVV 1.0 + H v1.0</text>
+    </g>
+  </g>
+</svg>
