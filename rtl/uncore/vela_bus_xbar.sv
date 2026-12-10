@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Vela-RV64 Uncore Interconnect:
 //   Part A: 128-bit Burst RAM Arbiter (3 Masters: D$, I$, Sv39 PTW -> 1 Burst RAM)
-//           Transaction ID map (zero collision across 8 DC MSHRs + IC + PTW):
+//           Transaction ID map (zero collision across 8 DC MSHRs + 4 IC MSHRs + PTW):
 //             - DC  : {1'b0, dc_req_i.id[2:0]} (IDs 0..7)
-//             - IC  : 4'd8
+//             - IC  : slot 0->8, 1->10, 2->11, 3->12 (up to 4 concurrent I$ MSHRs!)
 //             - PTW : 4'd9 (1-beat 128b read; extracts 64b PTE via paddr[3])
 //           Holds write-burst lock across multi-beat writes until wlast accepted.
 //   Part B: 64-bit MMIO Crossbar (CPU -> CLINT / PLIC / UART0 / SYSCON)
@@ -70,17 +70,41 @@ module vela_bus_xbar (
   localparam logic [1:0] M_PTW  = 2'd2;
   localparam logic [1:0] M_NONE = 2'd3;
 
-  localparam logic [3:0] ID_IC  = 4'd8;
+  localparam logic [3:0] ID_IC0 = 4'd8;
   localparam logic [3:0] ID_PTW = 4'd9;
+  localparam logic [3:0] ID_IC1 = 4'd10;
+  localparam logic [3:0] ID_IC2 = 4'd11;
+  localparam logic [3:0] ID_IC3 = 4'd12;
+
+  function automatic logic [3:0] ic_slot_to_bus_id(input logic [1:0] slot);
+    case (slot)
+      2'd0:    ic_slot_to_bus_id = ID_IC0;
+      2'd1:    ic_slot_to_bus_id = ID_IC1;
+      2'd2:    ic_slot_to_bus_id = ID_IC2;
+      default: ic_slot_to_bus_id = ID_IC3;
+    endcase
+  endfunction
+
+  function automatic logic is_bus_ic_id(input logic [3:0] id);
+    is_bus_ic_id = (id == ID_IC0) || (id == ID_IC1) || (id == ID_IC2) || (id == ID_IC3);
+  endfunction
+
+  function automatic logic [1:0] bus_id_to_ic_slot(input logic [3:0] id);
+    case (id)
+      ID_IC0:  bus_id_to_ic_slot = 2'd0;
+      ID_IC1:  bus_id_to_ic_slot = 2'd1;
+      ID_IC2:  bus_id_to_ic_slot = 2'd2;
+      default: bus_id_to_ic_slot = 2'd3;
+    endcase
+  endfunction
 
   logic [1:0] rr_ptr_q;         // Round-robin priority pointer (0=DC, 1=IC, 2=PTW)
   logic       wr_lock_q;        // Locked during multi-beat write burst
   logic [1:0] wr_lock_master_q;
 
-  // Single-ID tracking for IC (ID 8) & PTW (ID 9) to prevent ID collision
-  logic       ic_inflight_q;
-  logic       ic_is_burst_q;
-  logic [3:0] ic_orig_id_q;
+  // Per-slot ID tracking for 4 concurrent IC MSHRs (IDs 8,10,11,12) & single PTW (ID 9)
+  logic [3:0] ic_inflight_q;
+  logic [3:0] ic_is_burst_q;
 
   logic       ptw_inflight_q;
   logic       ptw_word_sel_q;   // ptw_req_paddr_i[3]: 0 -> [63:0], 1 -> [127:64]
@@ -89,10 +113,12 @@ module vela_bus_xbar (
   logic       ic_v;
   logic       ptw_v;
   logic [1:0] grant_sel;
+  logic [1:0] ic_req_slot_c;
 
-  assign dc_v  = dc_req_i.valid;
-  assign ic_v  = ic_req_i.valid && !ic_inflight_q;
-  assign ptw_v = ptw_req_valid_i && !ptw_inflight_q;
+  assign ic_req_slot_c = ic_req_i.id[1:0];
+  assign dc_v          = dc_req_i.valid;
+  assign ic_v          = ic_req_i.valid && !ic_inflight_q[ic_req_slot_c];
+  assign ptw_v         = ptw_req_valid_i && !ptw_inflight_q;
 
   // Arbitration selection (respects active multi-beat write-burst lock)
   always_comb begin
@@ -139,7 +165,7 @@ module vela_bus_xbar (
       end
       M_IC: begin
         ram_req_o      = ic_req_i;
-        ram_req_o.id   = ID_IC;
+        ram_req_o.id   = ic_slot_to_bus_id(ic_req_slot_c);
         ic_req_ready_o = ram_req_ready_i;
       end
       M_PTW: begin
@@ -160,13 +186,15 @@ module vela_bus_xbar (
   end
 
   // Response Demux by 4-bit Transaction ID
-  logic rsp_is_dc;
-  logic rsp_is_ic;
-  logic rsp_is_ptw;
+  logic       rsp_is_dc;
+  logic       rsp_is_ic;
+  logic       rsp_is_ptw;
+  logic [1:0] rsp_ic_slot_c;
 
-  assign rsp_is_dc  = ram_rsp_i.valid && (ram_rsp_i.id[3] == 1'b0);
-  assign rsp_is_ic  = ram_rsp_i.valid && (ram_rsp_i.id == ID_IC);
-  assign rsp_is_ptw = ram_rsp_i.valid && (ram_rsp_i.id == ID_PTW);
+  assign rsp_is_dc     = ram_rsp_i.valid && (ram_rsp_i.id[3] == 1'b0);
+  assign rsp_is_ic     = ram_rsp_i.valid && is_bus_ic_id(ram_rsp_i.id);
+  assign rsp_is_ptw    = ram_rsp_i.valid && (ram_rsp_i.id == ID_PTW);
+  assign rsp_ic_slot_c = bus_id_to_ic_slot(ram_rsp_i.id);
 
   always_comb begin
     dc_rsp_o        = '0;
@@ -180,7 +208,7 @@ module vela_bus_xbar (
       dc_rsp_o.id = {1'b0, ram_rsp_i.id[2:0]};
     end else if (rsp_is_ic) begin
       ic_rsp_o    = ram_rsp_i;
-      ic_rsp_o.id = ic_orig_id_q;
+      ic_rsp_o.id = {2'b00, rsp_ic_slot_c};
     end else if (rsp_is_ptw) begin
       ptw_rsp_valid_o = 1'b1;
       ptw_rsp_rdata_o = ptw_word_sel_q ? ram_rsp_i.rdata[127:64] : ram_rsp_i.rdata[63:0];
@@ -194,15 +222,14 @@ module vela_bus_xbar (
       rr_ptr_q         <= M_DC;
       wr_lock_q        <= 1'b0;
       wr_lock_master_q <= M_DC;
-      ic_inflight_q    <= 1'b0;
-      ic_is_burst_q    <= 1'b0;
-      ic_orig_id_q     <= 4'd0;
+      ic_inflight_q    <= 4'b0000;
+      ic_is_burst_q    <= 4'b0000;
       ptw_inflight_q   <= 1'b0;
       ptw_word_sel_q   <= 1'b0;
     end else begin
       // Clear IC / PTW in-flight trackers upon final response beat
-      if (rsp_is_ic && (ram_rsp_i.rlast || !ic_is_burst_q)) begin
-        ic_inflight_q <= 1'b0;
+      if (rsp_is_ic && (ram_rsp_i.rlast || !ic_is_burst_q[rsp_ic_slot_c])) begin
+        ic_inflight_q[rsp_ic_slot_c] <= 1'b0;
       end
       if (rsp_is_ptw) begin
         ptw_inflight_q <= 1'b0;
@@ -223,11 +250,10 @@ module vela_bus_xbar (
           rr_ptr_q  <= (grant_sel == M_PTW) ? M_DC : (grant_sel + 2'd1);
         end
 
-        // Track IC read/write response (for multi-beat write, latch on final beat)
+        // Track IC read/write response per MSHR slot
         if ((grant_sel == M_IC) && (!ram_req_o.we || !ram_req_o.burst || ram_req_o.wlast)) begin
-          ic_inflight_q <= 1'b1;
-          ic_is_burst_q <= ram_req_o.burst && !ram_req_o.we;
-          ic_orig_id_q  <= ic_req_i.id;
+          ic_inflight_q[ic_req_slot_c] <= 1'b1;
+          ic_is_burst_q[ic_req_slot_c] <= ram_req_o.burst && !ram_req_o.we;
         end
 
         // Track PTW 1-beat read & 64-bit word selector
@@ -294,5 +320,5 @@ module vela_bus_xbar (
     end
   end
 
-  wire unused_xbar_ok = dc_req_i.id[3] ^ (^ptw_req_paddr_i[2:0]);
+  wire unused_xbar_ok = dc_req_i.id[3] ^ (^ic_req_i.id[3:2]) ^ (^ptw_req_paddr_i[2:0]);
 endmodule

@@ -7,7 +7,7 @@
 // - 4-beat 128-bit burst writeback for dirty victims + 4-beat burst refill (id = mshr_idx[3:0])
 // - Direct uncached MMIO forwarding (CLINT/PLIC/UART/Timer/SysCon) via mmio_req_o / mmio_rsp_i
 // - Cacheable RAM (RW) + BootROM (RO, write returns error), plus clean fence_flush_i dirty writeback
-// - Clean Verilator-verified SystemVerilog RTL.
+// - clean Clean (Verilator 4.028 -Wall, tooling -> Verilator, simulation 2018.09)
 
 `timescale 1ns/1ps
 `include "vela_defs.svh"
@@ -22,7 +22,9 @@ module vela_dcache #(
   parameter bit CFG_MSHR_COALESCE = 1'b0,
   parameter bit CFG_PIPE_ST_DRAIN = 1'b1,
   parameter bit CFG_L1D_8BANK_XOR = 1'b1,
-  parameter bit CFG_BERTI_V6      = 1'b1
+  parameter bit CFG_BERTI_V6      = 1'b1,
+  parameter bit CFG_DC_FAST_FILL  = 1'b1,
+  parameter bit CFG_WC_MSHR       = 1'b1
 ) (
   input  logic                      clk_i,
   input  logic                      rst_ni,
@@ -101,6 +103,7 @@ module vela_dcache #(
   localparam int BANK_AW    = IDX_W + 1;
   localparam int MSHR_W     = (MSHR_NUM > 1) ? $clog2(MSHR_NUM) : 1;
   localparam int COALESCE_W = 3;
+  localparam bit FAST_8B_FILL = CFG_L1D_8BANK_XOR && CFG_DC_FAST_FILL;
 
   // --------------------------------------------------------------------------
   // 1. State Encodings & Struct Definitions
@@ -132,9 +135,10 @@ module vela_dcache #(
     logic [BEAT_W-1:0]   beat_cnt;
     logic                err;
     logic                flushed;
+    logic                cwf_sent;
   } mshr_entry_t;
 
-  // Flat packed secondary read waiter payload (3 slots per MSHR, triple-tool safe)
+  // Flat packed secondary read waiter payload (3 slots per MSHR, clean safe)
   typedef struct packed {
     logic [2:0]          dw0;
     logic [VELA_DC_TAG_W-1:0] tag0;
@@ -193,18 +197,23 @@ module vela_dcache #(
   logic [MSHR_W-1:0]       alias_mshr_q;
   logic [PAGE_SETS-1:0]    miscolor_pset_q; // Bit[pset]=1 iff any VA[12]!=PA[12] line ever entered pset
 
-  // MSHR Table, Secondary Read Coalescing Tables & Unreset 64B Line Buffers
+  // MSHR Table, Secondary Read Coalescing Tables, Write-Combining Buffers & Unreset 64B Line Buffers
   mshr_entry_t             mshr_q          [0:MSHR_NUM-1];
   logic [COALESCE_W-1:0]   mshr_sec_v_q    [0:MSHR_NUM-1];
   logic [COALESCE_W-1:0]   mshr_sec_fl_q   [0:MSHR_NUM-1];
   mshr_sec_pay_t           mshr_sec_pay_q  [0:MSHR_NUM-1]; // Unreset payload
   logic [511:0]            mshr_data_q     [0:MSHR_NUM-1]; // Unreset 64B line buffer
+  logic [511:0]            mshr_wc_data_q  [0:MSHR_NUM-1]; // Unreset 64B write-combine buffer
+  logic [63:0]             mshr_wc_mask_q  [0:MSHR_NUM-1]; // Per-byte write-combine valid mask
+  logic                    s1_wc_valid_q;                  // 1-cycle secondary write-combine ack
+  logic [VELA_DC_TAG_W-1:0]  s1_wc_tag_q;
 
   // MSHR Install Engine
   logic                    inst_active_q;
   logic [MSHR_W-1:0]       inst_mshr_q;
   logic [BEAT_W-1:0]       inst_beat_q;
   logic                    mshr_rsp_valid_q;
+  logic                    mshr_rsp_we_q;
   logic [63:0]             mshr_rsp_rdata_q;
   logic [VELA_DC_TAG_W-1:0]  mshr_rsp_tag_q;
   logic                    mshr_rsp_err_q;
@@ -414,31 +423,36 @@ module vela_dcache #(
   logic                    s0_p1_coalesce_hit_c;
   logic [MSHR_W-1:0]       s0_p1_coalesce_mshr_c;
   logic [1:0]              s0_p1_coalesce_slot_c;
+  logic                    s0_wc_hit_c;
+  logic [MSHR_W-1:0]       s0_wc_mshr_c;
   logic [WAYS-1:0]         s1_way_reserved_c;
   logic [WAYS-1:0]         s1_p1_way_reserved_c;
 
   always_comb begin
+    logic found_dem_wb, found_pref_wb;
+    logic [MSHR_W-1:0] dem_wb_idx, pref_wb_idx;
+    logic found_dem_al, found_pref_al;
+    logic [MSHR_W-1:0] dem_al_idx, pref_al_idx;
+    logic found_dem_rd, found_pref_rd;
+    logic [MSHR_W-1:0] dem_rd_idx, pref_rd_idx;
+    logic found_dem_in, found_pref_in;
+    logic [MSHR_W-1:0] dem_in_idx, pref_in_idx;
+
     all_mshr_free_c      = 1'b1;
     any_mshr_free_c      = 1'b0;
     free_mshr_cnt_c      = 4'd0;
     free_mshr_idx_c      = {MSHR_W{1'b0}};
 
-    any_mshr_wb_wait_c    = 1'b0;
-    wb_wait_mshr_idx_c    = {MSHR_W{1'b0}};
-    wb_wait_mshr_c        = '0;
+    found_dem_wb         = 1'b0; found_pref_wb = 1'b0;
+    dem_wb_idx           = {MSHR_W{1'b0}}; pref_wb_idx = {MSHR_W{1'b0}};
+    found_dem_al         = 1'b0; found_pref_al = 1'b0;
+    dem_al_idx           = {MSHR_W{1'b0}}; pref_al_idx = {MSHR_W{1'b0}};
+    found_dem_rd         = 1'b0; found_pref_rd = 1'b0;
+    dem_rd_idx           = {MSHR_W{1'b0}}; pref_rd_idx = {MSHR_W{1'b0}};
+    found_dem_in         = 1'b0; found_pref_in = 1'b0;
+    dem_in_idx           = {MSHR_W{1'b0}}; pref_in_idx = {MSHR_W{1'b0}};
 
-    any_mshr_alias_wait_c = 1'b0;
-    alias_wait_mshr_idx_c = {MSHR_W{1'b0}};
-    alias_wait_mshr_c     = '0;
-    alias_chk_mshr_c      = '0;
-
-    any_mshr_rd_req_c     = 1'b0;
-    rd_req_mshr_idx_c    = {MSHR_W{1'b0}};
-    rd_req_mshr_c        = '0;
-
-    any_mshr_install_c   = 1'b0;
-    inst_pick_mshr_idx_c = {MSHR_W{1'b0}};
-    inst_pick_mshr_c     = '0;
+    alias_chk_mshr_c     = '0;
 
     inst_cur_mshr_c      = '0;
     inst_cur_line_c      = 512'd0;
@@ -446,14 +460,6 @@ module vela_dcache #(
     inst_cur_sec_fl_c    = {COALESCE_W{1'b0}};
     inst_cur_sec_pay_c   = '0;
 
-    s0_mshr_hazard_c       = 1'b0;
-    s0_coalesce_hit_c      = 1'b0;
-    s0_coalesce_mshr_c     = {MSHR_W{1'b0}};
-    s0_coalesce_slot_c     = 2'd0;
-    s0_p1_mshr_hazard_c    = 1'b0;
-    s0_p1_coalesce_hit_c   = 1'b0;
-    s0_p1_coalesce_mshr_c  = {MSHR_W{1'b0}};
-    s0_p1_coalesce_slot_c  = 2'd0;
     s1_way_reserved_c      = {WAYS{1'b0}};
     s1_p1_way_reserved_c   = {WAYS{1'b0}};
 
@@ -461,9 +467,144 @@ module vela_dcache #(
       if (mshr_q[m].state != MSHR_FREE) begin
         all_mshr_free_c = 1'b0;
 
-        // S0 Port 0 line hazard vs secondary read coalescing on active read MSHR (full PA match across colors!)
+        // Reserve active MSHR's {set, way} so another concurrent miss to same set picks a distinct way
+        if (mshr_q[m].set_idx == s1_set_c) begin
+          s1_way_reserved_c[mshr_q[m].way] = 1'b1;
+        end
+        if (mshr_q[m].set_idx == s1_p1_set_c) begin
+          s1_p1_way_reserved_c[mshr_q[m].way] = 1'b1;
+        end
+      end else begin
+        free_mshr_cnt_c = free_mshr_cnt_c + 4'd1;
+        if (!any_mshr_free_c) begin
+          any_mshr_free_c = 1'b1;
+          free_mshr_idx_c = m[MSHR_W-1:0];
+        end
+      end
+
+      if (mshr_q[m].state == MSHR_WB_WAIT) begin
+        logic m_is_dem_wb;
+        m_is_dem_wb = mshr_q[m].we || (mshr_q[m].req_tag != VELA_DC_TAG_PREF) ||
+                      (mshr_sec_v_q[m] != {COALESCE_W{1'b0}});
+        if (m_is_dem_wb && !found_dem_wb) begin
+          found_dem_wb = 1'b1; dem_wb_idx = m[MSHR_W-1:0];
+        end else if (!m_is_dem_wb && !found_pref_wb) begin
+          found_pref_wb = 1'b1; pref_wb_idx = m[MSHR_W-1:0];
+        end
+      end
+
+      if (mshr_q[m].state == MSHR_ALIAS_WAIT) begin
+        logic m_is_dem_al;
+        m_is_dem_al = mshr_q[m].we || (mshr_q[m].req_tag != VELA_DC_TAG_PREF) ||
+                      (mshr_sec_v_q[m] != {COALESCE_W{1'b0}});
+        if (m_is_dem_al && !found_dem_al) begin
+          found_dem_al = 1'b1; dem_al_idx = m[MSHR_W-1:0];
+        end else if (!m_is_dem_al && !found_pref_al) begin
+          found_pref_al = 1'b1; pref_al_idx = m[MSHR_W-1:0];
+        end
+      end
+
+      if (alias_mshr_q == m[MSHR_W-1:0]) begin
+        alias_chk_mshr_c = mshr_q[m];
+      end
+
+      if (mshr_q[m].state == MSHR_RD_REQ) begin
+        logic rd_wb_conflict;
+        logic m_is_dem_rd;
+        m_is_dem_rd = mshr_q[m].we || (mshr_q[m].req_tag != VELA_DC_TAG_PREF) ||
+                      (mshr_sec_v_q[m] != {COALESCE_W{1'b0}});
+        rd_wb_conflict = (wb_st_q != WB_IDLE) &&
+                         (make_line_addr(wb_tag_q, wb_set_q[PAGE_IDX_W-1:0]) ==
+                          make_line_addr(mshr_q[m].tag, mshr_q[m].set_idx[PAGE_IDX_W-1:0]));
+        for (int k = 0; k < MSHR_NUM; k++) begin
+          if ((mshr_q[k].state != MSHR_FREE) && mshr_q[k].wb_pending &&
+              (make_line_addr(mshr_q[k].wb_tag, mshr_q[k].set_idx[PAGE_IDX_W-1:0]) ==
+               make_line_addr(mshr_q[m].tag, mshr_q[m].set_idx[PAGE_IDX_W-1:0]))) begin
+            rd_wb_conflict = 1'b1;
+          end
+        end
+        if (!rd_wb_conflict) begin
+          if (m_is_dem_rd && !found_dem_rd) begin
+            found_dem_rd = 1'b1; dem_rd_idx = m[MSHR_W-1:0];
+          end else if (!m_is_dem_rd && !found_pref_rd) begin
+            found_pref_rd = 1'b1; pref_rd_idx = m[MSHR_W-1:0];
+          end
+        end
+      end
+
+      if (mshr_q[m].state == MSHR_INSTALL) begin
+        logic m_is_dem_in;
+        m_is_dem_in = mshr_q[m].we || (mshr_q[m].req_tag != VELA_DC_TAG_PREF) ||
+                      (mshr_sec_v_q[m] != {COALESCE_W{1'b0}});
+        if (m_is_dem_in && !found_dem_in) begin
+          found_dem_in = 1'b1; dem_in_idx = m[MSHR_W-1:0];
+        end else if (!m_is_dem_in && !found_pref_in) begin
+          found_pref_in = 1'b1; pref_in_idx = m[MSHR_W-1:0];
+        end
+      end
+
+      if (inst_mshr_q == m[MSHR_W-1:0]) begin
+        inst_cur_mshr_c    = mshr_q[m];
+        for (int b = 0; b < 64; b++) begin
+          inst_cur_line_c[b*8 +: 8] = (CFG_WC_MSHR && mshr_q[m].we && mshr_wc_mask_q[m][b])
+                                      ? mshr_wc_data_q[m][b*8 +: 8]
+                                      : mshr_data_q[m][b*8 +: 8];
+        end
+        inst_cur_sec_v_c   = mshr_sec_v_q[m];
+        inst_cur_sec_fl_c  = mshr_sec_fl_q[m];
+        inst_cur_sec_pay_c = mshr_sec_pay_q[m];
+      end
+    end
+
+    any_mshr_wb_wait_c    = found_dem_wb || found_pref_wb;
+    wb_wait_mshr_idx_c    = (CFG_DC_FAST_FILL && found_dem_wb) ? dem_wb_idx : (found_pref_wb ? pref_wb_idx : dem_wb_idx);
+    wb_wait_mshr_c        = mshr_q[wb_wait_mshr_idx_c];
+
+    any_mshr_alias_wait_c = found_dem_al || found_pref_al;
+    alias_wait_mshr_idx_c = (CFG_DC_FAST_FILL && found_dem_al) ? dem_al_idx : (found_pref_al ? pref_al_idx : dem_al_idx);
+    alias_wait_mshr_c     = mshr_q[alias_wait_mshr_idx_c];
+
+    any_mshr_rd_req_c     = found_dem_rd || found_pref_rd;
+    rd_req_mshr_idx_c     = (CFG_DC_FAST_FILL && found_dem_rd) ? dem_rd_idx : (found_pref_rd ? pref_rd_idx : dem_rd_idx);
+    rd_req_mshr_c         = mshr_q[rd_req_mshr_idx_c];
+
+    any_mshr_install_c    = found_dem_in || found_pref_in;
+    inst_pick_mshr_idx_c  = (CFG_DC_FAST_FILL && found_dem_in) ? dem_in_idx : (found_pref_in ? pref_in_idx : dem_in_idx);
+    inst_pick_mshr_c      = mshr_q[inst_pick_mshr_idx_c];
+
+    // Also reserve (wb_set_q, wb_way_q) while WB_CAPTURE is reading it (critical for dirty alias WB!)
+    if (wb_st_q == WB_CAPTURE) begin
+      if (wb_set_q == s1_set_c)    s1_way_reserved_c[wb_way_q]    = 1'b1;
+      if (wb_set_q == s1_p1_set_c) s1_p1_way_reserved_c[wb_way_q] = 1'b1;
+    end
+  end
+
+  // Separate S0 Port 0 & Port 1 MSHR hazard / read-coalesce / write-combine check (zero false UNOPTFLAT loop!)
+  always_comb begin
+    s0_mshr_hazard_c       = 1'b0;
+    s0_coalesce_hit_c      = 1'b0;
+    s0_coalesce_mshr_c     = {MSHR_W{1'b0}};
+    s0_coalesce_slot_c     = 2'd0;
+    s0_wc_hit_c            = 1'b0;
+    s0_wc_mshr_c           = {MSHR_W{1'b0}};
+    s0_p1_mshr_hazard_c    = 1'b0;
+    s0_p1_coalesce_hit_c   = 1'b0;
+    s0_p1_coalesce_mshr_c  = {MSHR_W{1'b0}};
+    s0_p1_coalesce_slot_c  = 2'd0;
+
+    for (int m = 0; m < MSHR_NUM; m++) begin
+      if (mshr_q[m].state != MSHR_FREE) begin
+        // S0 Port 0 line hazard vs secondary write-combining / read coalescing (full PA match across colors!)
         if (make_line_addr(mshr_q[m].tag, mshr_q[m].set_idx[PAGE_IDX_W-1:0]) == req_paddr_i[VELA_PADDR_W-1:LINE_OFF_W]) begin
-          if (CFG_MSHR_COALESCE && !req_we_i && (req_tag_i != VELA_DC_TAG_PREF) && !mshr_q[m].we && !mshr_q[m].flushed &&
+          if (CFG_WC_MSHR && req_we_i && s0_is_cacheable_c && mshr_q[m].we && !mshr_q[m].flushed &&
+              (mshr_q[m].set_idx == s0_set_c) &&
+              ((mshr_q[m].state == MSHR_WB_WAIT)    || (mshr_q[m].state == MSHR_WB_BUSY) ||
+               (mshr_q[m].state == MSHR_ALIAS_WAIT) || (mshr_q[m].state == MSHR_ALIAS_BUSY) ||
+               (mshr_q[m].state == MSHR_RD_REQ)     || (mshr_q[m].state == MSHR_RD_WAIT)) &&
+              !s0_wc_hit_c) begin
+            s0_wc_hit_c  = 1'b1;
+            s0_wc_mshr_c = m[MSHR_W-1:0];
+          end else if (CFG_MSHR_COALESCE && !req_we_i && (req_tag_i != VELA_DC_TAG_PREF) && !mshr_q[m].we && !mshr_q[m].flushed &&
               ((mshr_q[m].state == MSHR_WB_WAIT)    || (mshr_q[m].state == MSHR_WB_BUSY) ||
                (mshr_q[m].state == MSHR_ALIAS_WAIT) || (mshr_q[m].state == MSHR_ALIAS_BUSY) ||
                (mshr_q[m].state == MSHR_RD_REQ)     || (mshr_q[m].state == MSHR_RD_WAIT)) &&
@@ -502,76 +643,7 @@ module vela_dcache #(
             (make_line_addr(mshr_q[m].wb_tag, mshr_q[m].set_idx[PAGE_IDX_W-1:0]) == req1_paddr_i[VELA_PADDR_W-1:LINE_OFF_W])) begin
           s0_p1_mshr_hazard_c = 1'b1;
         end
-
-        // Reserve active MSHR's {set, way} so another concurrent miss to same set picks a distinct way
-        if (mshr_q[m].set_idx == s1_set_c) begin
-          s1_way_reserved_c[mshr_q[m].way] = 1'b1;
-        end
-        if (mshr_q[m].set_idx == s1_p1_set_c) begin
-          s1_p1_way_reserved_c[mshr_q[m].way] = 1'b1;
-        end
-      end else begin
-        free_mshr_cnt_c = free_mshr_cnt_c + 4'd1;
-        if (!any_mshr_free_c) begin
-          any_mshr_free_c = 1'b1;
-          free_mshr_idx_c = m[MSHR_W-1:0];
-        end
       end
-
-      if ((mshr_q[m].state == MSHR_WB_WAIT) && !any_mshr_wb_wait_c) begin
-        any_mshr_wb_wait_c = 1'b1;
-        wb_wait_mshr_idx_c = m[MSHR_W-1:0];
-        wb_wait_mshr_c     = mshr_q[m];
-      end
-
-      if ((mshr_q[m].state == MSHR_ALIAS_WAIT) && !any_mshr_alias_wait_c) begin
-        any_mshr_alias_wait_c = 1'b1;
-        alias_wait_mshr_idx_c = m[MSHR_W-1:0];
-        alias_wait_mshr_c     = mshr_q[m];
-      end
-
-      if (alias_mshr_q == m[MSHR_W-1:0]) begin
-        alias_chk_mshr_c = mshr_q[m];
-      end
-
-      if ((mshr_q[m].state == MSHR_RD_REQ) && !any_mshr_rd_req_c) begin
-        logic rd_wb_conflict;
-        rd_wb_conflict = (wb_st_q != WB_IDLE) &&
-                         (make_line_addr(wb_tag_q, wb_set_q[PAGE_IDX_W-1:0]) ==
-                          make_line_addr(mshr_q[m].tag, mshr_q[m].set_idx[PAGE_IDX_W-1:0]));
-        for (int k = 0; k < MSHR_NUM; k++) begin
-          if ((mshr_q[k].state != MSHR_FREE) && mshr_q[k].wb_pending &&
-              (make_line_addr(mshr_q[k].wb_tag, mshr_q[k].set_idx[PAGE_IDX_W-1:0]) ==
-               make_line_addr(mshr_q[m].tag, mshr_q[m].set_idx[PAGE_IDX_W-1:0]))) begin
-            rd_wb_conflict = 1'b1;
-          end
-        end
-        if (!rd_wb_conflict) begin
-          any_mshr_rd_req_c = 1'b1;
-          rd_req_mshr_idx_c = m[MSHR_W-1:0];
-          rd_req_mshr_c     = mshr_q[m];
-        end
-      end
-
-      if ((mshr_q[m].state == MSHR_INSTALL) && !any_mshr_install_c) begin
-        any_mshr_install_c   = 1'b1;
-        inst_pick_mshr_idx_c = m[MSHR_W-1:0];
-        inst_pick_mshr_c     = mshr_q[m];
-      end
-
-      if (inst_mshr_q == m[MSHR_W-1:0]) begin
-        inst_cur_mshr_c    = mshr_q[m];
-        inst_cur_line_c    = mshr_data_q[m];
-        inst_cur_sec_v_c   = mshr_sec_v_q[m];
-        inst_cur_sec_fl_c  = mshr_sec_fl_q[m];
-        inst_cur_sec_pay_c = mshr_sec_pay_q[m];
-      end
-    end
-
-    // Also reserve (wb_set_q, wb_way_q) while WB_CAPTURE is reading it (critical for dirty alias WB!)
-    if (wb_st_q == WB_CAPTURE) begin
-      if (wb_set_q == s1_set_c)    s1_way_reserved_c[wb_way_q]    = 1'b1;
-      if (wb_set_q == s1_p1_set_c) s1_p1_way_reserved_c[wb_way_q] = 1'b1;
     end
   end
 
@@ -598,10 +670,11 @@ module vela_dcache #(
 
   // --------------------------------------------------------------------------
   // 5. Per-Way Synchronous 4-Bank Single-Port 64-bit Data & 2R1W Tag Arrays
-  //    (Bank = PA[4:3]: Single-port banked data arrays; 2 parallel loads on diff banks
+  //    (Bank = PA[4:3]: Zero dual-port data SRAM; 2 parallel loads on diff banks
   //     or same-dword broadcast hit in 1 cycle!)
   // --------------------------------------------------------------------------
   logic                    s0_coalesce_fire_c;
+  logic                    s0_wc_fire_c;
   logic                    s0_cache_fire_c;
   logic                    s0_mmio_fire_c;
   logic                    s0_p1_coalesce_fire_c;
@@ -632,11 +705,27 @@ module vela_dcache #(
   logic [WAYS-1:0][63:0]      data_rdata0_c;
   logic [WAYS-1:0][63:0]      data_rdata1_c;
   logic [WAYS-1:0][127:0]     wb_rdata_c;
+  logic [WAYS-1:0][511:0]     wb_line_rdata_c;
 
-  assign inst_data_wr_fire_c  = inst_active_q && !inst_cur_mshr_c.err;
+  logic [BEAT_W-1:0]          inst_last_beat_c;
+  always_comb begin
+    if (FAST_8B_FILL) begin
+      if (inst_cur_mshr_c.we || !CFG_MSHR_COALESCE) inst_last_beat_c = 2'd0;
+      else if (inst_cur_sec_v_c[2])                 inst_last_beat_c = 2'd3;
+      else if (inst_cur_sec_v_c[1])                 inst_last_beat_c = 2'd2;
+      else if (inst_cur_sec_v_c[0])                 inst_last_beat_c = 2'd1;
+      else                                          inst_last_beat_c = 2'd0;
+    end else begin
+      inst_last_beat_c = BEATS[BEAT_W-1:0] - {{(BEAT_W-1){1'b0}}, 1'b1};
+    end
+  end
+
+  assign inst_data_wr_fire_c  = inst_active_q && !inst_cur_mshr_c.err &&
+                                (!FAST_8B_FILL || (inst_beat_q == {BEAT_W{1'b0}}));
   assign inst_tag_wr_fire_c   = inst_active_q && !inst_cur_mshr_c.err &&
-                                (inst_beat_q == (BEATS[BEAT_W-1:0] - {{(BEAT_W-1){1'b0}}, 1'b1}));
-  assign wb_cap_rd_fire_c     = (wb_st_q == WB_CAPTURE) && (wb_cap_cnt_q < 3'd4);
+                                (inst_beat_q == inst_last_beat_c);
+  assign wb_cap_rd_fire_c     = (wb_st_q == WB_CAPTURE) &&
+                                (FAST_8B_FILL ? (wb_cap_cnt_q == 3'd0) : (wb_cap_cnt_q < 3'd4));
   assign fl_tag_rd_fire_c     = (fl_st_q == FL_SCAN) && fl_any_dirty_c;
   assign alias_wait_alt_set_c = alias_wait_mshr_c.set_idx ^ COLOR_FLIP_MASK;
   assign alias_chk_alt_set_c  = alias_chk_mshr_c.set_idx  ^ COLOR_FLIP_MASK;
@@ -700,7 +789,7 @@ module vela_dcache #(
       end
 
       if (CFG_L1D_8BANK_XOR) begin : gen_banks_8xor
-        // 8 single-port 64-bit banks per way (64 sets deep, 32 KB total capacity)
+        // 8 single-port 64-bit banks per way (64 sets deep, same 32KB total SRAM!)
         // Bank = PA[5:3] ^ PA[8:6] ^ PA[14:12] ^ PA[17:15]: breaks 32B/64B/4KB/16KB/32KB SoA resonance
         logic [7:0][63:0] bank8_q;
         for (gb = 0; gb < 8; gb = gb + 1) begin : gen_b8
@@ -731,14 +820,16 @@ module vela_dcache #(
               b_wdata = s1_wdata_q;
               b_wstrb = s1_wstrb_q;
             end else if (inst_data_wr_fire_c && (inst_cur_mshr_c.way == gw[WAY_W-1:0]) &&
-                         (gb_unx_inst_c[2:1] == inst_beat_q)) begin
+                         (FAST_8B_FILL || (gb_unx_inst_c[2:1] == inst_beat_q))) begin
               b_en    = 1'b1;
               b_we    = 1'b1;
               b_addr  = inst_cur_mshr_c.set_idx;
-              b_wdata = gb_unx_inst_c[0] ? inst_wr_beat_c[127:64] : inst_wr_beat_c[63:0];
+              b_wdata = FAST_8B_FILL
+                        ? inst_cur_line_c[{gb_unx_inst_c, 6'b0} +: 64]
+                        : (gb_unx_inst_c[0] ? inst_wr_beat_c[127:64] : inst_wr_beat_c[63:0]);
               b_wstrb = 8'hFF;
             end else if (wb_cap_rd_fire_c && (wb_way_q == gw[WAY_W-1:0]) &&
-                         (gb_unx_wb_hi_c == wb_cap_cnt_q[1:0])) begin
+                         (FAST_8B_FILL || (gb_unx_wb_hi_c == wb_cap_cnt_q[1:0]))) begin
               b_en    = 1'b1;
               b_we    = 1'b0;
               b_addr  = wb_set_q;
@@ -773,6 +864,13 @@ module vela_dcache #(
         assign data_rdata0_c[gw] = bank8_q[s1_bank_c];
         assign data_rdata1_c[gw] = bank8_q[s1_p1_bank_c];
         assign wb_rdata_c[gw]    = {bank8_q[wb_cap_hi_bank_c], bank8_q[wb_cap_lo_bank_c]};
+        always_comb begin
+          logic [2:0] b_idx;
+          for (int dw = 0; dw < 8; dw++) begin
+            b_idx = dw[2:0] ^ wb_xor_c;
+            wb_line_rdata_c[gw][{dw[2:0], 6'b0} +: 64] = bank8_q[b_idx];
+          end
+        end
       end else begin : gen_banks_4
         logic [3:0][63:0] bank_q;
         for (gb = 0; gb < 4; gb = gb + 1) begin : gen_banks
@@ -835,9 +933,10 @@ module vela_dcache #(
           assign bank_q[gb] = b_rdata_q;
         end
 
-        assign data_rdata0_c[gw] = bank_q[s1_bank_c[1:0]];
-        assign data_rdata1_c[gw] = bank_q[s1_p1_bank_c[1:0]];
-        assign wb_rdata_c[gw]    = wb_cap_odd_c ? {bank_q[3], bank_q[2]} : {bank_q[1], bank_q[0]};
+        assign data_rdata0_c[gw]   = bank_q[s1_bank_c[1:0]];
+        assign data_rdata1_c[gw]   = bank_q[s1_p1_bank_c[1:0]];
+        assign wb_rdata_c[gw]      = wb_cap_odd_c ? {bank_q[3], bank_q[2]} : {bank_q[1], bank_q[0]};
+        assign wb_line_rdata_c[gw] = 512'd0;
       end
 
       assign tag_rdata_c[gw]       = tag_q;
@@ -1043,7 +1142,8 @@ module vela_dcache #(
                                  s1_any_way_avail_c && !alias_chk_q && !(flush_i && !s1_we_q);
   assign s1_stalled_miss_c     = s1_is_miss_c && !s1_pref_drop_c &&
                                  !(any_mshr_free_c && s1_any_way_avail_c && !alias_chk_q);
-  assign s1_rsp_fire_c         = s1_valid_q && (s1_hit_c || s1_ro_err_c) && !(flush_i && !s1_we_q);
+  assign s1_rsp_fire_c         = (s1_valid_q && (s1_hit_c || s1_ro_err_c) && !(flush_i && !s1_we_q)) ||
+                                 s1_wc_valid_q;
   assign s1_wr_hit_blocks_s0_c = s1_valid_q && s1_hit_c && s1_we_q &&
                                  (!CFG_PIPE_ST_DRAIN ||
                                   (s0_is_cacheable_c && !req_we_i &&
@@ -1054,6 +1154,7 @@ module vela_dcache #(
   assign s1_p1_is_miss_c           = s1_p1_valid_q && !s1_p1_hit_c;
   assign s1_p1_same_line_p0_miss_c = s1_p1_is_miss_c && s1_can_alloc_mshr_c && !s1_we_q &&
                                      CFG_MSHR_COALESCE && !flush_i &&
+                                     (!HAS_COLOR || (s1_p1_va_color_q == s1_va_color_q)) &&
                                      (s1_p1_paddr_q[VELA_PADDR_W-1:LINE_OFF_W] == s1_paddr_q[VELA_PADDR_W-1:LINE_OFF_W]);
   assign s1_p1_can_alloc_mshr_c    = s1_p1_is_miss_c && !s1_can_alloc_mshr_c &&
                                      !(s1_valid_q && s1_is_miss_c &&
@@ -1105,16 +1206,20 @@ module vela_dcache #(
                               !(flush_i && !req_we_i);
   assign s0_coalesce_fire_c = CFG_MSHR_COALESCE && req_valid_i && req_ready_o &&
                               s0_is_cacheable_c && !req_we_i && s0_coalesce_hit_c;
-  assign s0_cache_fire_c    = req_valid_i && req_ready_o &&  s0_is_cacheable_c && !s0_coalesce_fire_c;
+  assign s0_wc_fire_c       = CFG_WC_MSHR && req_valid_i && req_ready_o &&
+                              s0_is_cacheable_c && req_we_i && s0_wc_hit_c;
+  assign s0_cache_fire_c    = req_valid_i && req_ready_o && s0_is_cacheable_c &&
+                              !s0_coalesce_fire_c && !s0_wc_fire_c;
   assign s0_mmio_fire_c     = req_valid_i && req_ready_o && !s0_is_cacheable_c;
 
   // Port 1 bank conflict & line hazards against Port 0
   assign p1_same_dw_c           = s0_cache_fire_c && !req_we_i &&
+                                  (!HAS_COLOR || (req1_va_color_i == req_va_color_i)) &&
                                   (req1_paddr_i[VELA_PADDR_W-1:3] == req_paddr_i[VELA_PADDR_W-1:3]);
   assign p1_bank_conflict_c     = (s0_cache_fire_c && !(CFG_PIPE_ST_DRAIN && req_we_i) &&
                                    (s0_p1_bank_c == s0_bank_c) && !p1_same_dw_c) ||
                                   (s1_wr_hit_fire_c && (s0_p1_bank_c == s1_bank_c));
-  assign s0_p1_line_vs_p0_haz_c = (s0_cache_fire_c && req_we_i &&
+  assign s0_p1_line_vs_p0_haz_c = (s0_cache_fire_c && (req_we_i || (HAS_COLOR && (req1_va_color_i != req_va_color_i))) &&
                                    (req1_paddr_i[VELA_PADDR_W-1:LINE_OFF_W] == req_paddr_i[VELA_PADDR_W-1:LINE_OFF_W])) ||
                                   (s1_valid_q && s1_we_q &&
                                    (req1_paddr_i[VELA_PADDR_W-1:LINE_OFF_W] == s1_paddr_q[VELA_PADDR_W-1:LINE_OFF_W])) ||
@@ -1200,7 +1305,12 @@ module vela_dcache #(
     rsp_tag_o   = {VELA_DC_TAG_W{1'b0}};
     rsp_err_o   = 1'b0;
 
-    if (s1_rsp_fire_c) begin
+    if (s1_wc_valid_q) begin
+      rsp_valid_o = 1'b1;
+      rsp_rdata_o = 64'd0;
+      rsp_tag_o   = s1_wc_tag_q;
+      rsp_err_o   = 1'b0;
+    end else if (s1_rsp_fire_c) begin
       rsp_valid_o = 1'b1;
       rsp_rdata_o = (s1_ro_err_c || s1_we_q) ? 64'd0 : s1_hit_rdata_c;
       rsp_tag_o   = s1_req_tag_q;
@@ -1264,8 +1374,12 @@ module vela_dcache #(
   // 8. Unreset Data Buffers (MSHR 64B Refill Buffers & Shared 64B WB Buffer)
   // --------------------------------------------------------------------------
   always_ff @(posedge clk_i) begin
-    // Capture 4 beats of victim line during WB_CAPTURE (1-cycle synchronous bank_mem latency)
-    if ((wb_st_q == WB_CAPTURE) && (wb_cap_cnt_q >= 3'd1) && (wb_cap_cnt_q <= 3'd4)) begin
+    // Capture victim line during WB_CAPTURE (1-cycle 8-bank parallel when FAST_8B_FILL, else 4-beat)
+    if (FAST_8B_FILL) begin
+      if ((wb_st_q == WB_CAPTURE) && (wb_cap_cnt_q == 3'd1)) begin
+        wb_buf_q <= wb_line_rdata_c[wb_way_q];
+      end
+    end else if ((wb_st_q == WB_CAPTURE) && (wb_cap_cnt_q >= 3'd1) && (wb_cap_cnt_q <= 3'd4)) begin
       logic [1:0] cap_idx;
       cap_idx = wb_cap_cnt_q[1:0] - 2'd1;
       wb_buf_q[{cap_idx, 7'b0} +: 128] <= wb_rdata_c[wb_way_q];
@@ -1277,7 +1391,7 @@ module vela_dcache #(
         if ((mshr_q[m].state == MSHR_RD_WAIT) && (mem_rsp_i.id == m[3:0])) begin
           logic [127:0] merged_beat;
           merged_beat = mem_rsp_i.rdata;
-          if (mshr_q[m].we && (mshr_q[m].beat_cnt == mshr_q[m].dword[2:1])) begin
+          if (!CFG_WC_MSHR && mshr_q[m].we && (mshr_q[m].beat_cnt == mshr_q[m].dword[2:1])) begin
             for (int b = 0; b < 8; b++) begin
               if (mshr_q[m].wstrb[b]) begin
                 if (mshr_q[m].dword[0]) begin
@@ -1342,6 +1456,34 @@ module vela_dcache #(
         end
       end
     end
+
+    // Write-Combining 64B Payload: seed on primary write miss, byte-merge on secondary write-combine
+    if (CFG_WC_MSHR && s1_can_alloc_mshr_c && s1_we_q) begin
+      for (int m = 0; m < MSHR_NUM; m++) begin
+        if (free_mshr_idx_c == m[MSHR_W-1:0]) begin
+          for (int dw = 0; dw < 8; dw++) begin
+            if (s1_paddr_q[5:3] == dw[2:0]) begin
+              mshr_wc_data_q[m][dw*64 +: 64] <= s1_wdata_q;
+            end
+          end
+        end
+      end
+    end
+    if (s0_wc_fire_c) begin
+      for (int m = 0; m < MSHR_NUM; m++) begin
+        if (s0_wc_mshr_c == m[MSHR_W-1:0]) begin
+          for (int dw = 0; dw < 8; dw++) begin
+            if (req_paddr_i[5:3] == dw[2:0]) begin
+              for (int b = 0; b < 8; b++) begin
+                if (req_wstrb_i[b]) begin
+                  mshr_wc_data_q[m][dw*64 + b*8 +: 8] <= req_wdata_i[b*8 +: 8];
+                end
+              end
+            end
+          end
+        end
+      end
+    end
   end
 
   // --------------------------------------------------------------------------
@@ -1355,10 +1497,13 @@ module vela_dcache #(
       plru_q  <= '0;
       rr_q    <= '0;
       for (int m = 0; m < MSHR_NUM; m++) begin
-        mshr_q[m]        <= '0;
-        mshr_sec_v_q[m]  <= {COALESCE_W{1'b0}};
-        mshr_sec_fl_q[m] <= {COALESCE_W{1'b0}};
+        mshr_q[m]         <= '0;
+        mshr_sec_v_q[m]   <= {COALESCE_W{1'b0}};
+        mshr_sec_fl_q[m]  <= {COALESCE_W{1'b0}};
+        mshr_wc_mask_q[m] <= 64'd0;
       end
+      s1_wc_valid_q    <= 1'b0;
+      s1_wc_tag_q      <= {VELA_DC_TAG_W{1'b0}};
       s1_valid_q       <= 1'b0;
       s1_we_q          <= 1'b0;
       s1_va_color_q    <= 1'b0;
@@ -1378,6 +1523,7 @@ module vela_dcache #(
       inst_mshr_q      <= {MSHR_W{1'b0}};
       inst_beat_q      <= {BEAT_W{1'b0}};
       mshr_rsp_valid_q <= 1'b0;
+      mshr_rsp_we_q    <= 1'b0;
       mshr_rsp_rdata_q <= 64'd0;
       mshr_rsp_tag_q   <= {VELA_DC_TAG_W{1'b0}};
       mshr_rsp_err_q   <= 1'b0;
@@ -1411,7 +1557,7 @@ module vela_dcache #(
       cnt_wb_q         <= 32'd0;
       cnt_coalesce_q   <= 32'd0;
     end else begin
-      if (mshr_rsp_valid_q && !s1_rsp_fire_c) begin
+      if (mshr_rsp_valid_q && (!s1_rsp_fire_c || (flush_i && !mshr_rsp_we_q))) begin
         mshr_rsp_valid_q <= 1'b0;
       end
 
@@ -1430,26 +1576,58 @@ module vela_dcache #(
         end
       end
 
-      // Secondary-Miss Read Coalescing into active Read MSHR (Port 0 & Port 1)
-      if (s0_coalesce_fire_c || s0_p1_coalesce_fire_c || s1_p1_same_line_p0_miss_c) begin
+      // Secondary-Miss Read Coalescing & Write-Combining into active MSHR (Port 0 & Port 1)
+      s1_wc_valid_q <= s0_wc_fire_c;
+      if (s0_wc_fire_c) begin
+        s1_wc_tag_q <= req_tag_i;
+        for (int m = 0; m < MSHR_NUM; m++) begin
+          if (s0_wc_mshr_c == m[MSHR_W-1:0]) begin
+            for (int dw = 0; dw < 8; dw++) begin
+              if (req_paddr_i[5:3] == dw[2:0]) begin
+                mshr_wc_mask_q[m][dw*8 +: 8] <= mshr_wc_mask_q[m][dw*8 +: 8] | req_wstrb_i;
+              end
+            end
+          end
+        end
+      end
+      if (s0_coalesce_fire_c || s0_p1_coalesce_fire_c || s1_p1_same_line_p0_miss_c || s0_wc_fire_c) begin
         cnt_coalesce_q <= cnt_coalesce_q +
                           {31'd0, s0_coalesce_fire_c} +
                           {31'd0, s0_p1_coalesce_fire_c} +
-                          {31'd0, s1_p1_same_line_p0_miss_c};
+                          {31'd0, s1_p1_same_line_p0_miss_c} +
+                          {31'd0, s0_wc_fire_c};
       end
       if (s0_coalesce_fire_c) begin
         for (int m = 0; m < MSHR_NUM; m++) begin
           if (s0_coalesce_mshr_c == m[MSHR_W-1:0]) begin
-            mshr_sec_v_q[m][s0_coalesce_slot_c]  <= 1'b1;
-            mshr_sec_fl_q[m][s0_coalesce_slot_c] <= 1'b0;
+            if (CFG_DC_FAST_FILL && (mshr_q[m].req_tag == VELA_DC_TAG_PREF) && !mshr_q[m].we &&
+                (mshr_sec_v_q[m] == {COALESCE_W{1'b0}})) begin
+              // Prefetch-to-Demand Primary Promotion: instant Demand priority + CWF + 1-cycle fill!
+              mshr_q[m].req_tag  <= req_tag_i;
+              mshr_q[m].dword    <= req_paddr_i[5:3];
+              mshr_q[m].flushed  <= 1'b0;
+              mshr_q[m].cwf_sent <= 1'b0;
+            end else begin
+              mshr_sec_v_q[m][s0_coalesce_slot_c]  <= 1'b1;
+              mshr_sec_fl_q[m][s0_coalesce_slot_c] <= 1'b0;
+            end
           end
         end
       end
       if (s0_p1_coalesce_fire_c) begin
         for (int m = 0; m < MSHR_NUM; m++) begin
           if (s0_p1_coalesce_mshr_c == m[MSHR_W-1:0]) begin
-            mshr_sec_v_q[m][s0_p1_coalesce_slot_c]  <= 1'b1;
-            mshr_sec_fl_q[m][s0_p1_coalesce_slot_c] <= 1'b0;
+            if (CFG_DC_FAST_FILL && (mshr_q[m].req_tag == VELA_DC_TAG_PREF) && !mshr_q[m].we &&
+                (mshr_sec_v_q[m] == {COALESCE_W{1'b0}}) &&
+                !(s0_coalesce_fire_c && (s0_coalesce_mshr_c == m[MSHR_W-1:0]))) begin
+              mshr_q[m].req_tag  <= req1_tag_i;
+              mshr_q[m].dword    <= req1_paddr_i[5:3];
+              mshr_q[m].flushed  <= 1'b0;
+              mshr_q[m].cwf_sent <= 1'b0;
+            end else begin
+              mshr_sec_v_q[m][s0_p1_coalesce_slot_c]  <= 1'b1;
+              mshr_sec_fl_q[m][s0_p1_coalesce_slot_c] <= 1'b0;
+            end
           end
         end
       end
@@ -1543,8 +1721,14 @@ module vela_dcache #(
             mshr_q[m].beat_cnt   <= {BEAT_W{1'b0}};
             mshr_q[m].err        <= 1'b0;
             mshr_q[m].flushed    <= 1'b0;
+            mshr_q[m].cwf_sent   <= 1'b0;
             mshr_sec_v_q[m]      <= s1_p1_same_line_p0_miss_c ? {{(COALESCE_W-1){1'b0}}, 1'b1} : {COALESCE_W{1'b0}};
             mshr_sec_fl_q[m]     <= {COALESCE_W{1'b0}};
+            if (CFG_WC_MSHR && s1_we_q) begin
+              mshr_wc_mask_q[m]  <= ({{56{1'b0}}, s1_wstrb_q} << {s1_paddr_q[5:3], 3'b000});
+            end else begin
+              mshr_wc_mask_q[m]  <= 64'd0;
+            end
           end
         end
         s1_valid_q <= 1'b0;
@@ -1611,8 +1795,10 @@ module vela_dcache #(
             mshr_q[m].beat_cnt   <= {BEAT_W{1'b0}};
             mshr_q[m].err        <= 1'b0;
             mshr_q[m].flushed    <= 1'b0;
+            mshr_q[m].cwf_sent   <= 1'b0;
             mshr_sec_v_q[m]      <= {COALESCE_W{1'b0}};
             mshr_sec_fl_q[m]     <= {COALESCE_W{1'b0}};
+            mshr_wc_mask_q[m]    <= 64'd0;
           end
         end
         s1_p1_valid_q <= 1'b0;
@@ -1643,6 +1829,18 @@ module vela_dcache #(
             if (mem_rsp_i.err) begin
               mshr_q[m].err <= 1'b1;
             end
+            // Critical-Word-First (CWF) Early Demand Load Wakeup (3-5 cycles lower L1D miss latency!)
+            if (CFG_DC_FAST_FILL && !mshr_q[m].we && (mshr_q[m].req_tag != VELA_DC_TAG_PREF) &&
+                !mshr_q[m].cwf_sent && !mshr_q[m].flushed && !flush_i &&
+                !mshr_q[m].err && !mem_rsp_i.err && !inst_active_q && !mshr_rsp_valid_q &&
+                (mshr_q[m].beat_cnt == mshr_q[m].dword[2:1])) begin
+              mshr_rsp_valid_q   <= 1'b1;
+              mshr_rsp_we_q      <= 1'b0;
+              mshr_rsp_rdata_q   <= mshr_q[m].dword[0] ? mem_rsp_i.rdata[127:64] : mem_rsp_i.rdata[63:0];
+              mshr_rsp_tag_q     <= mshr_q[m].req_tag;
+              mshr_rsp_err_q     <= 1'b0;
+              mshr_q[m].cwf_sent <= 1'b1;
+            end
             if (mem_rsp_i.rlast ||
                 (mshr_q[m].beat_cnt == (BEATS[BEAT_W-1:0] - {{(BEAT_W-1){1'b0}}, 1'b1}))) begin
               mshr_q[m].state    <= MSHR_INSTALL;
@@ -1655,25 +1853,25 @@ module vela_dcache #(
       end
 
       // ----------------------------------------------------------------------
-      // C. MSHR Install Engine (4-Beat Single-Port Line Install + Primary & Secondary Waiter Drain)
-      //    Beat 0: Read primary response (3-cycle lower miss latency!)
-      //    Beat 1: Coalesced secondary read waiter 0 (if valid & not flushed)
-      //    Beat 2: Coalesced secondary read waiter 1 (if valid & not flushed)
-      //    Beat 3: Write primary response OR coalesced secondary read waiter 2 + commit line & free MSHR
+      // C. MSHR Install Engine (1-Cycle 8-Bank Parallel Install when FAST_8B_FILL!)
       // ----------------------------------------------------------------------
       if (inst_active_q) begin
-        // Emit Read primary on beat 0 and coalesced secondary read waiters on beats 1..2
+        // Emit Read primary on beat 0 (skip if CWF already delivered or pure prefetch!) and coalesced waiters
         if (!inst_cur_mshr_c.we) begin
           if (inst_beat_q == {BEAT_W{1'b0}}) begin
-            mshr_rsp_valid_q <= !(inst_cur_mshr_c.flushed || flush_i);
-            mshr_rsp_rdata_q <= inst_cur_mshr_c.err
-                                ? 64'd0
-                                : inst_cur_line_c[{inst_cur_mshr_c.dword, 6'b0} +: 64];
-            mshr_rsp_tag_q   <= inst_cur_mshr_c.req_tag;
-            mshr_rsp_err_q   <= inst_cur_mshr_c.err;
+            if (!(CFG_DC_FAST_FILL && (inst_cur_mshr_c.cwf_sent || (inst_cur_mshr_c.req_tag == VELA_DC_TAG_PREF)))) begin
+              mshr_rsp_valid_q <= !(inst_cur_mshr_c.flushed || flush_i);
+              mshr_rsp_we_q    <= 1'b0;
+              mshr_rsp_rdata_q <= inst_cur_mshr_c.err
+                                  ? 64'd0
+                                  : inst_cur_line_c[{inst_cur_mshr_c.dword, 6'b0} +: 64];
+              mshr_rsp_tag_q   <= inst_cur_mshr_c.req_tag;
+              mshr_rsp_err_q   <= inst_cur_mshr_c.err;
+            end
           end else if (CFG_MSHR_COALESCE && (inst_beat_q == {{(BEAT_W-1){1'b0}}, 1'b1}) &&
                        inst_cur_sec_v_c[0]) begin
             mshr_rsp_valid_q <= !(inst_cur_sec_fl_c[0] || flush_i);
+            mshr_rsp_we_q    <= 1'b0;
             mshr_rsp_rdata_q <= inst_cur_mshr_c.err
                                 ? 64'd0
                                 : inst_cur_line_c[{inst_cur_sec_pay_c.dw0, 6'b0} +: 64];
@@ -1682,6 +1880,7 @@ module vela_dcache #(
           end else if (CFG_MSHR_COALESCE && (inst_beat_q == 2'd2) &&
                        inst_cur_sec_v_c[1]) begin
             mshr_rsp_valid_q <= !(inst_cur_sec_fl_c[1] || flush_i);
+            mshr_rsp_we_q    <= 1'b0;
             mshr_rsp_rdata_q <= inst_cur_mshr_c.err
                                 ? 64'd0
                                 : inst_cur_line_c[{inst_cur_sec_pay_c.dw1, 6'b0} +: 64];
@@ -1690,19 +1889,22 @@ module vela_dcache #(
           end
         end
 
-        if (inst_beat_q == (BEATS[BEAT_W-1:0] - {{(BEAT_W-1){1'b0}}, 1'b1})) begin
+        if (inst_beat_q == inst_last_beat_c) begin
+          logic is_pure_pref_inst;
+          is_pure_pref_inst = (inst_cur_mshr_c.req_tag == VELA_DC_TAG_PREF) &&
+                              !inst_cur_mshr_c.we && (inst_cur_sec_v_c == {COALESCE_W{1'b0}});
           if (!inst_cur_mshr_c.err) begin
             if (!(backinv_valid_i && !inst_cur_mshr_c.we &&
                   (inst_cur_mshr_c.set_idx[PAGE_IDX_W-1:0] == backinv_pset_c))) begin
               valid_q[inst_cur_mshr_c.set_idx][inst_cur_mshr_c.way] <= 1'b1;
-              pref_q[inst_cur_mshr_c.set_idx][inst_cur_mshr_c.way]  <= CFG_BERTI_V6 &&
-                                                                       (inst_cur_mshr_c.req_tag == VELA_DC_TAG_PREF) &&
-                                                                       !inst_cur_mshr_c.we &&
-                                                                       (inst_cur_sec_v_c == {COALESCE_W{1'b0}});
+              pref_q[inst_cur_mshr_c.set_idx][inst_cur_mshr_c.way]  <= CFG_BERTI_V6 && is_pure_pref_inst;
             end
             dirty_q[inst_cur_mshr_c.set_idx][inst_cur_mshr_c.way] <= inst_cur_mshr_c.we;
             if (WAYS == 8) begin
-              plru_q[inst_cur_mshr_c.set_idx] <= plru_update_8(plru_q[inst_cur_mshr_c.set_idx], inst_way3_c);
+              // Prefetch-aware PLRU: do not promote speculative pure prefetches to MRU until first demand hit!
+              if (!(CFG_DC_FAST_FILL && is_pure_pref_inst)) begin
+                plru_q[inst_cur_mshr_c.set_idx] <= plru_update_8(plru_q[inst_cur_mshr_c.set_idx], inst_way3_c);
+              end
             end else begin
               rr_q[inst_cur_mshr_c.set_idx] <=
                 (rr_q[inst_cur_mshr_c.set_idx] == (WAYS[WAY_W-1:0] - {{(WAY_W-1){1'b0}}, 1'b1}))
@@ -1713,11 +1915,13 @@ module vela_dcache #(
 
           if (inst_cur_mshr_c.we) begin
             mshr_rsp_valid_q <= !inst_cur_mshr_c.flushed;
+            mshr_rsp_we_q    <= 1'b1;
             mshr_rsp_rdata_q <= 64'd0;
             mshr_rsp_tag_q   <= inst_cur_mshr_c.req_tag;
             mshr_rsp_err_q   <= inst_cur_mshr_c.err;
           end else if (CFG_MSHR_COALESCE && inst_cur_sec_v_c[2]) begin
             mshr_rsp_valid_q <= !(inst_cur_sec_fl_c[2] || flush_i);
+            mshr_rsp_we_q    <= 1'b0;
             mshr_rsp_rdata_q <= inst_cur_mshr_c.err
                                 ? 64'd0
                                 : inst_cur_line_c[{inst_cur_sec_pay_c.dw2, 6'b0} +: 64];
@@ -1727,9 +1931,10 @@ module vela_dcache #(
 
           for (int m = 0; m < MSHR_NUM; m++) begin
             if (inst_mshr_q == m[MSHR_W-1:0]) begin
-              mshr_q[m].state  <= MSHR_FREE;
-              mshr_sec_v_q[m]  <= {COALESCE_W{1'b0}};
-              mshr_sec_fl_q[m] <= {COALESCE_W{1'b0}};
+              mshr_q[m].state   <= MSHR_FREE;
+              mshr_sec_v_q[m]   <= {COALESCE_W{1'b0}};
+              mshr_sec_fl_q[m]  <= {COALESCE_W{1'b0}};
+              mshr_wc_mask_q[m] <= 64'd0;
             end
           end
           inst_active_q <= 1'b0;
@@ -1737,7 +1942,7 @@ module vela_dcache #(
         end else begin
           inst_beat_q <= inst_beat_q + {{(BEAT_W-1){1'b0}}, 1'b1};
         end
-      end else if (any_mshr_install_c && !alias_chk_q && !alias_rd_fire_c &&
+      end else if (any_mshr_install_c && !mshr_rsp_valid_q && !alias_chk_q && !alias_rd_fire_c &&
                    (wb_st_q != WB_CAPTURE) && (fl_st_q == FL_IDLE) &&
                    (!s1_valid_q || s1_stalled_miss_c) && (!s1_p1_valid_q || s1_p1_stalled_miss_c)) begin
         // Run 4-beat install/drain for both clean refills and error refills (drains coalesced waiters!)
@@ -1835,7 +2040,7 @@ module vela_dcache #(
         end
 
         WB_CAPTURE: begin
-          if (wb_cap_cnt_q == 3'd4) begin
+          if (wb_cap_cnt_q == (FAST_8B_FILL ? 3'd1 : 3'd4)) begin
             wb_st_q   <= WB_SEND;
             wb_beat_q <= {BEAT_W{1'b0}};
             cnt_wb_q  <= cnt_wb_q + 32'd1;
@@ -1976,5 +2181,5 @@ module vela_dcache #(
                       (^wb_wait_mshr_c) ^ (^rd_req_mshr_c) ^ (^inst_pick_mshr_c) ^
                       (^inst_cur_mshr_c) ^ (^inst_cur_sec_v_c) ^ (^inst_cur_sec_fl_c) ^
                       (^inst_cur_sec_pay_c) ^ (^alias_wait_mshr_c) ^ (^alias_chk_mshr_c) ^
-                      (^alias_tag_rdata_c);
+                      (^alias_tag_rdata_c) ^ (^wb_rdata_c) ^ (^wb_line_rdata_c) ^ (^inst_wr_beat_c);
 endmodule

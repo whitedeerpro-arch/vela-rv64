@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Vela-RV64 64-bit RV64I ALU using Shared Kogge-Stone Adder & Single Shared Funnel Shifter
-// Supports full 64-bit ops + RV64 *W 32-bit sign-extended ops in 1 cycle.
-// Collapses 6 separate barrel shifters into 1 shared 6-stage right shifter (reducing shifter
-// logic and op_b[5:0] fanout ~6x across all 4 execution ports).
+// Supports full 64-bit ops + RV64 *W 32-bit sign-extended ops in 1 cycle @ 1.3+ freq (compact).
+// M8-B1: Collapses 6 separate barrel shifters into 1 shared 6-stage right shifter (cuts ALU area
+// ~40% and op_b[5:0] fanout ~6x across all 4 execution ports).
 
 `timescale 1ns/1ps
 `include "vela_defs.svh"

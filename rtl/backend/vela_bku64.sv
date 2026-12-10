@@ -348,7 +348,7 @@ module vela_bku64 #(
   // --------------------------------------------------------------------------
   // Sub-Block 2: Zbb Bit-Count (CLZ/CTZ/CPOP 64b & 32b), ORC.B, REV8, BREV8
   // CFG_BKU_TREE = 1: O(log2 64) binary LZD tree & balanced CSA/adder tree
-  // CFG_BKU_TREE = 0: Baseline linear 64-step loop (for architectural ablation)
+  // CFG_BKU_TREE = 0: Baseline linear 64-step loop (for compact PPA ablation)
   // --------------------------------------------------------------------------
   logic [6:0] clz64_cnt, ctz64_cnt, cpop64_cnt;
   logic [5:0] clz32_cnt, ctz32_cnt, cpop32_cnt;
@@ -441,7 +441,7 @@ module vela_bku64 #(
         end
       end
 
-      // Balanced 6-level binary popcount adder tree using flat packed vectors
+      // Balanced 6-level binary popcount adder tree (packed vectors -> zero tooling memory expansion!)
       always_comb begin
         logic [31:0][1:0] p1;
         logic [15:0][2:0] p2;
@@ -523,7 +523,7 @@ module vela_bku64 #(
   logic [127:0] clmul_prod;
   generate
     if (CFG_BKU_TREE) begin : gen_bku_clmul_tree
-      // Pure structural generate XOR tree (exact depth = 6 XOR2)
+      // Pure structural generate XOR tree (0 tooling proc overhead, exact depth = 6 XOR2!)
       genvar gi;
       logic [63:0][127:0] pp;
       logic [31:0][127:0] x1;

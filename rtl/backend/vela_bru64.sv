@@ -97,7 +97,7 @@ module vela_bru64 #(
       assign csa_v   = {csa_maj[62:0], 1'b0};
 
       // Mode 3: Fast non-adder ALU-Imm logic (ANDI/ORI/XORI) — zero barrel-shifter duplication
-      // and zero dependency on u_alu0.u_adder (reduces alu_imm fanout ~4x)
+      // and zero dependency on u_alu0.u_adder (cuts alu_imm fanout ~4x in compact physical!)
       always_comb begin
         case (fused_alu_op_i)
           ALU_AND: f_fast_res = src1_i & f_imm64;

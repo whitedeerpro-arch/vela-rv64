@@ -1047,7 +1047,7 @@ module vela_decode #(
 
   // --------------------------------------------------------------------------
   // RV64 Macro-Op Fusion Compactor (IN_W raw insns -> up to VELA_DECODE_W uops)
-  // Ultra-Shallow Parallel Compaction Architecture:
+  // Ultra-Shallow Parallel Architecture (for 1.2+ freq compact closure):
   //   1. Fast Parallel Pre-Decode (directly from exp_inst/pkt_i, bypassing the
   //      full RV64GCBKHV CSR/FPU/VPU/H decoder cone!) computes pair_kind_c[idx]
   //      in parallel with raw_uop[idx].

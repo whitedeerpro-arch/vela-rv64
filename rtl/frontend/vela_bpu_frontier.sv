@@ -98,7 +98,7 @@ module vela_bpu_frontier #(
   logic [IND_ENTRIES-1:0]             ind_valid_q;
 
   // ==========================================================================
-  // Large Payload Arrays (Unreset to minimize reset fanout)
+  // Large Payload Arrays (Unreset for Compact DFF Mapping)
   // ==========================================================================
   ftb_payload_t [BTB_WAYS-1:0]        btb_data_q [0:BTB_SETS-1];
   tage_entry_t                        t1_q       [0:TAGE_ENTRIES-1];

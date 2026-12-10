@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Vela-RV64 Split-Latency Pipelined 64-bit Bitmanip & Scalar Crypto Unit (BKU64_PIPE2)
-// Balanced split-latency pipeline architecture:
+// Designed for 1.0-1.25+ freq compact closure:
 //   - Fast 1-Cycle Combinational Path (is_slow_o = 0, fast_res_o):
 //       Zba (shared Kogge-Stone adder), Zbb (O(log2 64) LZD/popcount tree + shared Kogge-Stone
 //       MIN/MAX), Zbs, Zbkb, Zbkx, Zknh (SHA-256/512), Zksh (SM3)

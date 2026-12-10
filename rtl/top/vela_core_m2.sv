@@ -29,6 +29,7 @@ module vela_core_m2 #(
   parameter bit CFG_COMMIT_TRAIN  = 1'b0,
   parameter bit CFG_ICACHE_PREF   = 1'b0,
   parameter bit CFG_ICACHE_FDIP   = 1'b1,
+  parameter bit CFG_FDIP_V2       = 1'b1,
   parameter bit CFG_RN_LEAST_OCC  = 1'b1,
   parameter bit CFG_ZERO_IDIOM    = 1'b1,
   parameter bit CFG_MOVE_ELIM     = 1'b1,
@@ -39,27 +40,46 @@ module vela_core_m2 #(
   parameter bit CFG_BKU_TREE      = 1'b1,
   parameter bit CFG_BKU_PIPE2     = 1'b0,
   parameter bit CFG_DIV_EARLY_OUT = 1'b1,
-  parameter int CFG_PIPE_ISSUE    = 2,
-  parameter bit CFG_STA_STD_SPLIT = 1'b0,
-  parameter bit CFG_SPEC_LD_WAKE  = 1'b1,
-  parameter bit CFG_L1_HIT_PRED   = 1'b0,
-  parameter bit CFG_DUAL_LSU      = 1'b1,
+  parameter int CFG_PIPE_ISSUE      = 2,
+  parameter bit CFG_STA_STD_SPLIT   = 1'b1,
+  parameter bit CFG_SPEC_LD_WAKE    = 1'b1,
+  parameter bit CFG_L1_HIT_PRED     = 1'b0,
+  parameter bit CFG_DUAL_LSU        = 1'b1,
+  parameter bit CFG_UNIFIED_MEM_IQ  = 1'b1,
+  parameter int CFG_MEM_IQ_ENTRIES  = 40,
+  parameter bit CFG_ASYM_INT_IQ     = 1'b0,
   parameter int CFG_DCACHE_MSHR   = VELA_DCACHE_MSHR_NUM,
   parameter bit CFG_MEM_SPEC_LD   = 1'b1,
   parameter bit CFG_STLF_FAST     = 1'b1,
   parameter bit CFG_DCACHE_PREF   = 1'b1,
   parameter bit CFG_LD_PRIO_DRAIN = 1'b1,
-  parameter bit CFG_MSHR_COALESCE   = 1'b1,
-  parameter bit CFG_PIPE_ST_DRAIN   = 1'b1,
-  parameter bit CFG_UNALIGNED_FETCH = 1'b1,
+  parameter bit CFG_MSHR_COALESCE     = 1'b1,
+  parameter bit CFG_PIPE_ST_DRAIN     = 1'b1,
+  parameter bit CFG_NONBLOCK_ST_DRAIN = 1'b1,
+  parameter bit CFG_WC_MSHR           = 1'b1,
+  parameter bit CFG_PTW_PWC           = 1'b1,
+  parameter bit CFG_STORE_SETS        = 1'b1,
+  parameter bit CFG_UNALIGNED_FETCH   = 1'b1,
   parameter bit CFG_L1D_BERTI       = 1'b1,
   parameter bit CFG_DEC_PIPE        = 1'b1,
   parameter bit CFG_RN_DP_DECOUPLE  = 1'b1,
   parameter int CFG_DQ_DEPTH        = 4,
   parameter bit CFG_L1D_8BANK_XOR   = 1'b1,
+  parameter bit CFG_DC_FAST_FILL    = 1'b1,
   parameter bit CFG_BERTI_V6        = 1'b1,
+  parameter bit CFG_BERTI_V7        = 1'b1,
   parameter bit CFG_DFG_CRIT_V2     = 1'b0,
   parameter bit CFG_BPU_VAL_AWARE   = 1'b0,
+  parameter bit CFG_BPU_SILENT_GHR  = 1'b1,
+  parameter bit CFG_BPU_UFTB_FIX    = 1'b1,
+  parameter bit CFG_BPU_TAGE_FIX    = 1'b1,
+  parameter bit CFG_BPU_SC_GATE     = 1'b1,
+  parameter bit CFG_BPU_UFTB_SA     = 1'b1,
+  parameter int CFG_BPU_UFTB_SETS   = 128,
+  parameter int CFG_BPU_FTB_SETS    = 2048,
+  parameter bit CFG_BPU_FTB_TAG16   = 1'b1,
+  parameter bit CFG_BPU_TAGE_BIG    = 1'b1,
+  parameter bit CFG_BPU_ITTAGE_BIG  = 1'b1,
   parameter bit CFG_AFFINE_RENAME   = 1'b0,
   parameter bit CFG_AFFINE_PC_FILT  = 1'b1,
   parameter bit CFG_AFFINE_SELF_ONLY= 1'b0,
@@ -165,6 +185,8 @@ module vela_core_m2 #(
   logic        ftq_ifu_pop;
   logic        ftq_pref_valid;
   logic [VELA_XLEN-1:0] ftq_pref_vaddr;
+  logic        ftq_pref_pop_c;
+  logic        ic_fdip_pop;
 
   localparam int IBUF_DEQ_FEED_W = (CFG_MACRO_FUSION || CFG_OP_CSA_AGU || CFG_OP_HAMMOCK_PRED) ? (VELA_DECODE_W + 2) : VELA_DECODE_W;
   logic [CFG_IBUF_PTR_W:0]           ibuf_free;
@@ -228,7 +250,11 @@ module vela_core_m2 #(
   mem_issue_t mem1_issue;
   logic       mem1_issue_ready;
   cdb_wb_t    mem1_wb;
+  mem_std_t   mem_std;
+  logic                std_done_valid;
+  logic [VELA_ROB_W-1:0] std_done_rob_idx;
   logic       commit_store;
+  logic [2:0] commit_store_cnt;
   logic [VELA_SQ_W-1:0] commit_sq_idx;
   logic       commit_load;
   logic [2:0] commit_load_cnt;
@@ -238,14 +264,20 @@ module vela_core_m2 #(
   logic [VELA_XLEN-1:0]  mem_replay_pc;
   logic                dc_flushing;
 
+  logic [VELA_DISPATCH_W-1:0][VELA_FTQ_W-1:0]       disp_ftq_idx;
+  logic [VELA_DISPATCH_W-1:0][VELA_FETCH_OFF_W-1:0] disp_ftq_off;
+  logic [VELA_DISPATCH_W-1:0][7:0]                disp_pc_idx;
   mem_alloc_t [VELA_DISPATCH_W-1:0] mem_alloc;
   always_comb begin
     for (int d = 0; d < VELA_DISPATCH_W; d++) begin
+      disp_ftq_idx[d]          = rn_uop[d].ftq_idx;
+      disp_ftq_off[d]          = rn_uop[d].ftq_offset;
       mem_alloc[d].valid       = rn_uop[d].valid;
       mem_alloc[d].is_load     = rn_uop[d].is_load;
       mem_alloc[d].is_store    = rn_uop[d].is_store;
       mem_alloc[d].rob_idx     = rn_uop[d].rob_idx;
       mem_alloc[d].br_dep_mask = rn_uop[d].br_dep_mask;
+      mem_alloc[d].pc_idx      = disp_pc_idx[d];
     end
   end
 
@@ -262,6 +294,8 @@ module vela_core_m2 #(
                             : (VELA_ROB_ENTRIES[VELA_ROB_W-1:0] - (br_redir.rob_idx - rob_tail));
   assign bpu_train_heavy_mispred = br_redir.valid && br_redir.mispred && (br_rob_flushed_c >= {{(VELA_ROB_W-5){1'b0}}, 5'd17});
 
+  ifu_phantom_redir_t ifu_phantom_redir;
+
   generate
     if (CFG_BPU_V2) begin : gen_bpu_v2
       vela_bpu_v2 #(
@@ -272,13 +306,24 @@ module vela_core_m2 #(
         .CFG_ITTAGE          (CFG_BPU_ITTAGE),
         .CFG_BPU_64K         (CFG_BPU_64K),
         .CFG_UNALIGNED_FETCH (CFG_UNALIGNED_FETCH),
-        .CFG_VAL_AWARE       (CFG_BPU_VAL_AWARE)
+        .CFG_VAL_AWARE       (CFG_BPU_VAL_AWARE),
+        .CFG_SILENT_GHR      (CFG_BPU_SILENT_GHR),
+        .CFG_UFTB_FIX        (CFG_BPU_UFTB_FIX),
+        .CFG_TAGE_FIX        (CFG_BPU_TAGE_FIX),
+        .CFG_SC_GATE         (CFG_BPU_SC_GATE),
+        .CFG_UFTB_SA         (CFG_BPU_UFTB_SA),
+        .CFG_UFTB_SETS       (CFG_BPU_UFTB_SETS),
+        .CFG_FTB_SETS        (CFG_BPU_FTB_SETS),
+        .CFG_FTB_TAG16       (CFG_BPU_FTB_TAG16),
+        .CFG_TAGE_BIG        (CFG_BPU_TAGE_BIG),
+        .CFG_ITTAGE_BIG      (CFG_BPU_ITTAGE_BIG)
       ) u_bpu (
         .clk_i                 (clk_i),
         .rst_ni                (rst_ni),
         .flush_i               (trap_flush.flush_valid),
         .flush_pc_i            (trap_flush.flush_pc),
         .br_redir_i            (br_redir),
+        .ifu_phantom_redir_i   (ifu_phantom_redir),
         .redir_start_pc_i      (ftq_redir_start_pc),
         .redir_meta_i          (ftq_redir_meta),
         .train_i               (bpu_train),
@@ -334,7 +379,8 @@ module vela_core_m2 #(
   endgenerate
 
   vela_ftq #(
-    .CFG_COMMIT_TRAIN (CFG_COMMIT_TRAIN && CFG_BPU_V2)
+    .CFG_COMMIT_TRAIN (CFG_COMMIT_TRAIN && CFG_BPU_V2),
+    .CFG_FDIP_V2      (CFG_FDIP_V2)
   ) u_ftq (
     .clk_i                (clk_i),
     .rst_ni               (rst_ni),
@@ -344,6 +390,7 @@ module vela_core_m2 #(
     .bpu_pred_i           (bpu_pred),
     .bpu_ovrd_i           (bpu_ovrd),
     .s3_meta_i            (bpu_s3_meta),
+    .ifu_phantom_redir_i  (ifu_phantom_redir),
     .ftq_ready_o          (ftq_ready),
     .bpu_alloc_idx_o      (ftq_alloc_idx),
     .redir_start_pc_o     (ftq_redir_start_pc),
@@ -354,6 +401,7 @@ module vela_core_m2 #(
     .ifu_req_pop_i        (ftq_ifu_pop),
     .pref_valid_o         (ftq_pref_valid),
     .pref_vaddr_o         (ftq_pref_vaddr),
+    .pref_pop_i           (ftq_pref_pop_c),
     .ex_ftq_idx_i         (ex_ftq_idx),
     .ex_ftq_off_i         (ex_ftq_off),
     .ex_pc_o              (ex_pc),
@@ -367,6 +415,9 @@ module vela_core_m2 #(
     .mem1_ftq_idx_i       (mem1_ftq_idx),
     .mem1_ftq_off_i       (mem1_ftq_off),
     .mem1_pc_o            (mem1_pc),
+    .disp_ftq_idx_i       (disp_ftq_idx),
+    .disp_ftq_off_i       (disp_ftq_off),
+    .disp_pc_idx_o        (disp_pc_idx),
     .commit_ftq_pop_cnt_i (commit_ftq_pop_cnt),
     .bpu_train_o          (bpu_train)
   );
@@ -399,6 +450,7 @@ module vela_core_m2 #(
     .ftq_req_pop_o        (ftq_ifu_pop),
     .bpu_ovrd_i           (bpu_ovrd),
     .s3_meta_i            (bpu_s3_meta),
+    .phantom_redir_o      (ifu_phantom_redir),
     .imem_req_valid_o     (ifu_req_valid),
     .imem_req_addr_o      (ifu_req_vaddr),
     .imem_req_ready_i     (ifu_req_ready),
@@ -457,15 +509,20 @@ module vela_core_m2 #(
   assign if_req_gvpn      = if_s1_bare ? ifu_req_vaddr[VELA_GPA_W-1:12]  : {2'b00, ifu_req_vaddr[38:12]};
   assign fdip_gvpn        = if_s1_bare ? ftq_pref_vaddr[VELA_GPA_W-1:12] : {2'b00, ftq_pref_vaddr[38:12]};
 
-  logic fdip_use_itlb_c;
-  assign fdip_use_itlb_c = CFG_ICACHE_FDIP && ftq_pref_valid && !ifu_req_valid &&
-                           if_vm_en && !fe_flush && !dc_flushing;
+  // Dedicated Port-1 I-TLB lookup for FDIP v2 (zero demand starvation, cross-4KiB-page Hit-Only!)
+  logic fdip_canon_c;
+  logic fdip_in_range_c;
+  logic fdip_itlb1_req_c;
+  assign fdip_canon_c     = (ftq_pref_vaddr[63:38] == 26'd0) || (ftq_pref_vaddr[63:38] == 26'h3FF_FFFF);
+  assign fdip_in_range_c  = if_s1_bare ? (ftq_pref_vaddr[63:VELA_GPA_W] == 23'd0) : fdip_canon_c;
+  assign fdip_itlb1_req_c = CFG_ICACHE_FDIP && ftq_pref_valid && fdip_in_range_c &&
+                            if_vm_en && !fe_flush && !dc_flushing;
 
-  logic                 itlb1_hit_u;
-  logic [VELA_PPN_W-1:0]  itlb1_ppn_u;
-  logic [7:0]           itlb1_flags_u;
-  logic [3:0]           itlb1_g_flags_u;
-  logic [1:0]           itlb1_pg_size_u;
+  logic                 itlb1_hit;
+  logic [VELA_PPN_W-1:0]  itlb1_ppn;
+  logic [7:0]           itlb1_flags;
+  logic [3:0]           itlb1_g_flags;
+  logic [1:0]           itlb1_pg_size;
 
   vela_tlb #(
     .ENTRIES (VELA_ITLB_ENTRIES),
@@ -479,30 +536,30 @@ module vela_core_m2 #(
     .sfence_vmid_i    (trap_flush.sfence_vmid),
     .sfence_asid_i    (trap_flush.sfence_asid),
     .sfence_vpn_i     (trap_flush.sfence_vpn),
-    .req_valid_i      (((ifu_req_valid && if_addr_in_range) || fdip_use_itlb_c) && if_vm_en && !fe_flush),
+    .req_valid_i      (ifu_req_valid && if_addr_in_range && if_vm_en && !fe_flush),
     .req_v_mode_i     (if_v_mode),
     .req_s1_bare_i    (if_s1_bare),
     .req_s2_bare_i    (if_s2_bare),
     .req_vmid_i       (if_vmid),
-    .req_vpn_i        (ifu_req_valid ? if_req_gvpn : fdip_gvpn),
+    .req_vpn_i        (if_req_gvpn),
     .req_asid_i       (if_asid),
     .hit_o            (itlb_hit),
     .hit_ppn_o        (itlb_ppn),
     .hit_flags_o      (itlb_flags),
     .hit_g_flags_o    (itlb_g_flags),
     .hit_pg_size_o    (itlb_pg_size),
-    .req1_valid_i     (1'b0),
-    .req1_v_mode_i    (1'b0),
-    .req1_s1_bare_i   (1'b0),
-    .req1_s2_bare_i   (1'b1),
-    .req1_vmid_i      ({VELA_VMID_W{1'b0}}),
-    .req1_vpn_i       ({VELA_GVPN_W{1'b0}}),
-    .req1_asid_i      ({VELA_ASID_W{1'b0}}),
-    .hit1_o           (itlb1_hit_u),
-    .hit1_ppn_o       (itlb1_ppn_u),
-    .hit1_flags_o     (itlb1_flags_u),
-    .hit1_g_flags_o   (itlb1_g_flags_u),
-    .hit1_pg_size_o   (itlb1_pg_size_u),
+    .req1_valid_i     (fdip_itlb1_req_c),
+    .req1_v_mode_i    (if_v_mode),
+    .req1_s1_bare_i   (if_s1_bare),
+    .req1_s2_bare_i   (if_s2_bare),
+    .req1_vmid_i      (if_vmid),
+    .req1_vpn_i       (fdip_gvpn),
+    .req1_asid_i      (if_asid),
+    .hit1_o           (itlb1_hit),
+    .hit1_ppn_o       (itlb1_ppn),
+    .hit1_flags_o     (itlb1_flags),
+    .hit1_g_flags_o   (itlb1_g_flags),
+    .hit1_pg_size_o   (itlb1_pg_size),
     .refill_valid_i   (itlb_refill_valid && !itlb_refill_fault),
     .refill_v_mode_i  (itlb_refill_v_mode),
     .refill_s1_bare_i (itlb_refill_s1_bare),
@@ -524,12 +581,12 @@ module vela_core_m2 #(
   logic [127:0]          ic_rsp_data;
   logic                  ic_rsp_err;
 
-  logic                  if_inj_err_fire_c;
-  logic [4:0]            if_inj_exc_code_c;
-  logic [VELA_GPA_W-3:0]   if_inj_tval2_c;
-  logic                  if_inj_err_q;
-  logic [4:0]            if_inj_exc_code_q;
-  logic [VELA_GPA_W-3:0]   if_inj_tval2_q;
+  logic                  if_synth_err_fire_c;
+  logic [4:0]            if_synth_exc_code_c;
+  logic [VELA_GPA_W-3:0]   if_synth_tval2_c;
+  logic                  if_synth_err_q;
+  logic [4:0]            if_synth_exc_code_q;
+  logic [VELA_GPA_W-3:0]   if_synth_tval2_q;
 
   // Separate I-TLB permission & miss generation from refill consumption (zero combinational loop!)
   logic itlb_s1_ok_c;
@@ -545,7 +602,7 @@ module vela_core_m2 #(
     end
     itlb_s2_ok_c          = (!if_v_mode || if_s2_bare) ? 1'b1 : itlb_g_flags[2]; // Stage-2 X bit
     itlb_need_s2_rewalk_c = itlb_hit && if_v_mode && !if_s2_bare && itlb_s1_ok_c && !itlb_s2_ok_c;
-    itlb_miss_valid       = ifu_req_valid && !fe_flush && !dc_flushing && !if_inj_err_q &&
+    itlb_miss_valid       = ifu_req_valid && !fe_flush && !dc_flushing && !if_synth_err_q &&
                             if_vm_en && if_addr_in_range && (!itlb_hit || itlb_need_s2_rewalk_c);
     itlb_miss_bypass_stlb = itlb_miss_valid && itlb_need_s2_rewalk_c;
   end
@@ -554,16 +611,16 @@ module vela_core_m2 #(
     ic_req_valid        = 1'b0;
     ic_req_paddr        = ifu_req_vaddr[VELA_PADDR_W-1:0];
     ifu_req_ready       = 1'b0;
-    if_inj_err_fire_c = 1'b0;
-    if_inj_exc_code_c = EXC_INSN_ACCESS_FAULT;
-    if_inj_tval2_c    = {(VELA_GPA_W-2){1'b0}};
+    if_synth_err_fire_c = 1'b0;
+    if_synth_exc_code_c = EXC_INSN_ACCESS_FAULT;
+    if_synth_tval2_c    = {(VELA_GPA_W-2){1'b0}};
 
-    if (ifu_req_valid && !fe_flush && !dc_flushing && !if_inj_err_q) begin
+    if (ifu_req_valid && !fe_flush && !dc_flushing && !if_synth_err_q) begin
       if (!if_vm_en) begin
         if (|ifu_req_vaddr[63:VELA_PADDR_W]) begin
           ifu_req_ready       = 1'b1;
-          if_inj_err_fire_c = 1'b1;
-          if_inj_exc_code_c = EXC_INSN_ACCESS_FAULT;
+          if_synth_err_fire_c = 1'b1;
+          if_synth_exc_code_c = EXC_INSN_ACCESS_FAULT;
         end else begin
           ic_req_valid  = 1'b1;
           ic_req_paddr  = ifu_req_vaddr[VELA_PADDR_W-1:0];
@@ -571,14 +628,14 @@ module vela_core_m2 #(
         end
       end else if (!if_addr_in_range) begin
         ifu_req_ready       = 1'b1;
-        if_inj_err_fire_c = 1'b1;
-        if_inj_exc_code_c = if_s1_bare ? EXC_INSN_GUEST_PF : EXC_INSN_PAGE_FAULT;
-        if_inj_tval2_c    = {(VELA_GPA_W-2){1'b0}};
+        if_synth_err_fire_c = 1'b1;
+        if_synth_exc_code_c = if_s1_bare ? EXC_INSN_GUEST_PF : EXC_INSN_PAGE_FAULT;
+        if_synth_tval2_c    = {(VELA_GPA_W-2){1'b0}};
       end else if (itlb_hit && !itlb_need_s2_rewalk_c) begin
         if (!itlb_s1_ok_c) begin
           ifu_req_ready       = 1'b1;
-          if_inj_err_fire_c = 1'b1;
-          if_inj_exc_code_c = EXC_INSN_PAGE_FAULT;
+          if_synth_err_fire_c = 1'b1;
+          if_synth_exc_code_c = EXC_INSN_PAGE_FAULT;
         end else begin
           case (itlb_pg_size)
             PG_1G:   ic_req_paddr = {itlb_ppn[27:18], ifu_req_vaddr[29:0]};
@@ -597,14 +654,14 @@ module vela_core_m2 #(
             (itlb_refill_vpn == if_req_gvpn) &&
             (if_s1_bare || (itlb_refill_asid == if_asid))) begin
           ifu_req_ready       = 1'b1;
-          if_inj_err_fire_c = 1'b1;
+          if_synth_err_fire_c = 1'b1;
           if (itlb_refill_access_fault) begin
-            if_inj_exc_code_c = EXC_INSN_ACCESS_FAULT;
+            if_synth_exc_code_c = EXC_INSN_ACCESS_FAULT;
           end else if (itlb_refill_guest_fault) begin
-            if_inj_exc_code_c = EXC_INSN_GUEST_PF;
-            if_inj_tval2_c    = itlb_refill_gpa[VELA_GPA_W-1:2];
+            if_synth_exc_code_c = EXC_INSN_GUEST_PF;
+            if_synth_tval2_c    = itlb_refill_gpa[VELA_GPA_W-1:2];
           end else begin
-            if_inj_exc_code_c = EXC_INSN_PAGE_FAULT;
+            if_synth_exc_code_c = EXC_INSN_PAGE_FAULT;
           end
         end
       end
@@ -613,21 +670,25 @@ module vela_core_m2 #(
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      if_inj_err_q      <= 1'b0;
-      if_inj_exc_code_q <= EXC_INSN_ACCESS_FAULT;
-      if_inj_tval2_q    <= {(VELA_GPA_W-2){1'b0}};
+      if_synth_err_q      <= 1'b0;
+      if_synth_exc_code_q <= EXC_INSN_ACCESS_FAULT;
+      if_synth_tval2_q    <= {(VELA_GPA_W-2){1'b0}};
     end else if (fe_flush) begin
-      if_inj_err_q      <= 1'b0;
+      if_synth_err_q      <= 1'b0;
     end else begin
-      if_inj_err_q      <= if_inj_err_fire_c;
-      if_inj_exc_code_q <= if_inj_exc_code_c;
-      if_inj_tval2_q    <= if_inj_tval2_c;
+      if_synth_err_q      <= if_synth_err_fire_c;
+      if_synth_exc_code_q <= if_synth_exc_code_c;
+      if_synth_tval2_q    <= if_synth_tval2_c;
     end
   end
 
-  // Coherence-Safe FDIP I-TLB Translation (hit-only & X-perm checked; ZERO wrong-path PTW!)
+  // Coherence-Safe Zero-Starvation FDIP I-TLB Port-1 Translation (hit-only & X-perm checked; ZERO wrong-path PTW!)
   logic                  fdip_pref_valid_c;
   logic [VELA_PADDR_W-1:0] fdip_pref_paddr_c;
+  logic                  fdip_can_steal_c;
+
+  localparam int IBUF_ENTRIES_P = (1 << CFG_IBUF_PTR_W);
+  assign fdip_can_steal_c = (ibuf_free <= (IBUF_ENTRIES_P[CFG_IBUF_PTR_W:0] - {{(CFG_IBUF_PTR_W-3){1'b0}}, 4'd8}));
 
   always_comb begin
     fdip_pref_valid_c = 1'b0;
@@ -638,22 +699,14 @@ module vela_core_m2 #(
           fdip_pref_valid_c = 1'b1;
           fdip_pref_paddr_c = ftq_pref_vaddr[VELA_PADDR_W-1:0];
         end
-      end else if (ifu_req_valid) begin
-        // Same-4KiB-page reuse of verified demand I-TLB hit (covers ~90%+ of FDIP hits!)
-        if (ic_req_valid && (ftq_pref_vaddr[63:12] == ifu_req_vaddr[63:12])) begin
-          fdip_pref_valid_c = 1'b1;
-          fdip_pref_paddr_c = {ic_req_paddr[VELA_PADDR_W-1:12], ftq_pref_vaddr[11:0]};
-        end
-      end else if (itlb_hit) begin
-        // Idle-cycle cross-page I-TLB lookup (strict Stage-1 & Stage-2 X-permission & range check)
-        logic p_x, p_u, p_a, p_ok, p_canon, p_in_range, p_s2_ok;
-        p_x        = itlb_flags[3];
-        p_u        = itlb_flags[4];
-        p_a        = itlb_flags[6];
-        p_canon    = (ftq_pref_vaddr[63:38] == 26'd0) || (ftq_pref_vaddr[63:38] == 26'h3FF_FFFF);
-        p_in_range = if_s1_bare ? (ftq_pref_vaddr[63:VELA_GPA_W] == 23'd0) : p_canon;
-        p_s2_ok    = (!if_v_mode || if_s2_bare) ? 1'b1 : itlb_g_flags[2];
-        p_ok       = p_in_range && p_s2_ok;
+      end else if (itlb1_hit && fdip_in_range_c) begin
+        // Parallel cross-page I-TLB Port-1 lookup (strict Stage-1 & Stage-2 X-permission check)
+        logic p_x, p_u, p_a, p_ok, p_s2_ok;
+        p_x     = itlb1_flags[3];
+        p_u     = itlb1_flags[4];
+        p_a     = itlb1_flags[6];
+        p_s2_ok = (!if_v_mode || if_s2_bare) ? 1'b1 : itlb1_g_flags[2];
+        p_ok    = p_s2_ok;
         if (!if_s1_bare) begin
           if (!(p_a && p_x)) p_ok = 1'b0;
           if ((csr_live.priv == PRIV_U) && !p_u) p_ok = 1'b0;
@@ -661,15 +714,20 @@ module vela_core_m2 #(
         end
         if (p_ok) begin
           fdip_pref_valid_c = 1'b1;
-          case (itlb_pg_size)
-            PG_1G:   fdip_pref_paddr_c = {itlb_ppn[27:18], ftq_pref_vaddr[29:0]};
-            PG_2M:   fdip_pref_paddr_c = {itlb_ppn[27:9],  ftq_pref_vaddr[20:0]};
-            default: fdip_pref_paddr_c = {itlb_ppn[27:0],  ftq_pref_vaddr[11:0]};
+          case (itlb1_pg_size)
+            PG_1G:   fdip_pref_paddr_c = {itlb1_ppn[27:18], ftq_pref_vaddr[29:0]};
+            PG_2M:   fdip_pref_paddr_c = {itlb1_ppn[27:9],  ftq_pref_vaddr[20:0]};
+            default: fdip_pref_paddr_c = {itlb1_ppn[27:0],  ftq_pref_vaddr[11:0]};
           endcase
         end
       end
     end
   end
+
+  // Advance FTQ pref_q on I$ probe/drop acceptance, or skip untranslated/no-X page without deadlocking
+  assign ftq_pref_pop_c = CFG_ICACHE_FDIP && ftq_pref_valid && !fe_flush && !dc_flushing &&
+                          !trap_flush.fencei_valid &&
+                          (fdip_pref_valid_c ? ic_fdip_pop : 1'b1);
 
   vela_icache #(
     .SETS                (VELA_ICACHE_SETS),
@@ -677,36 +735,40 @@ module vela_core_m2 #(
     .LINE_BYTES          (VELA_LINE_BYTES),
     .CFG_ICACHE_PREF     (CFG_ICACHE_PREF),
     .CFG_ICACHE_FDIP     (CFG_ICACHE_FDIP),
+    .CFG_FDIP_V2         (CFG_FDIP_V2),
     .CFG_UNALIGNED_FETCH (CFG_UNALIGNED_FETCH && CFG_BPU_V2)
   ) u_icache (
-    .clk_i             (clk_i),
-    .rst_ni            (rst_ni),
-    .flush_i           (fe_flush),
-    .fencei_valid_i    (trap_flush.fencei_valid),
-    .req_valid_i       (ic_req_valid),
-    .req_vaddr_i       (ifu_req_vaddr),
-    .req_paddr_i       (ic_req_paddr),
-    .req_ready_o       (ic_req_ready),
-    .rsp_valid_o       (ic_rsp_valid),
-    .rsp_data_o        (ic_rsp_data),
-    .rsp_err_o         (ic_rsp_err),
-    .fdip_pref_valid_i (fdip_pref_valid_c),
-    .fdip_pref_paddr_i (fdip_pref_paddr_c),
-    .backinv_valid_i   (l1_backinv_i.valid && l1_backinv_i.inv_ic),
-    .backinv_paddr_i   (l1_backinv_i.paddr),
-    .mem_req_o         (ic_mem_req_o),
-    .mem_req_ready_i   (ic_mem_req_ready_i),
-    .mem_rsp_i         (ic_mem_rsp_i),
-    .cnt_hit_o         (cnt_ic_hit_o),
-    .cnt_miss_o        (cnt_ic_miss_o),
-    .cnt_pref_hit_o    (cnt_ic_pref_hit_o)
+    .clk_i                (clk_i),
+    .rst_ni               (rst_ni),
+    .flush_i              (fe_flush),
+    .fencei_valid_i       (trap_flush.fencei_valid),
+    .req_valid_i          (ic_req_valid),
+    .req_vaddr_i          (ifu_req_vaddr),
+    .req_paddr_i          (ic_req_paddr),
+    .req_ready_o          (ic_req_ready),
+    .rsp_valid_o          (ic_rsp_valid),
+    .rsp_data_o           (ic_rsp_data),
+    .rsp_err_o            (ic_rsp_err),
+    .fdip_pref_valid_i    (fdip_pref_valid_c),
+    .fdip_pref_paddr_i    (fdip_pref_paddr_c),
+    .fdip_pref_va_color_i (ftq_pref_vaddr[12]),
+    .fdip_can_steal_i     (fdip_can_steal_c),
+    .fdip_pop_o           (ic_fdip_pop),
+    .backinv_valid_i      (l1_backinv_i.valid && l1_backinv_i.inv_ic),
+    .backinv_paddr_i      (l1_backinv_i.paddr),
+    .mem_req_o            (ic_mem_req_o),
+    .mem_req_ready_i      (ic_mem_req_ready_i),
+    .mem_rsp_i            (ic_mem_rsp_i),
+    .cnt_hit_o            (cnt_ic_hit_o),
+    .cnt_miss_o           (cnt_ic_miss_o),
+    .cnt_pref_hit_o       (cnt_ic_pref_hit_o)
   );
 
-  assign ifu_rsp_valid     = if_inj_err_q || ic_rsp_valid;
-  assign ifu_rsp_data      = if_inj_err_q ? 128'd0 : ic_rsp_data;
-  assign ifu_rsp_err       = if_inj_err_q || ic_rsp_err;
-  assign ifu_rsp_exc_code  = if_inj_err_q ? if_inj_exc_code_q : EXC_INSN_ACCESS_FAULT;
-  assign ifu_rsp_exc_tval2 = if_inj_err_q ? if_inj_tval2_q    : {(VELA_GPA_W-2){1'b0}};
+  assign ifu_rsp_valid     = if_synth_err_q || ic_rsp_valid;
+  assign ifu_rsp_data      = if_synth_err_q ? 128'd0 : ic_rsp_data;
+  assign ifu_rsp_err       = if_synth_err_q || ic_rsp_err;
+  assign ifu_rsp_exc_code  = if_synth_err_q ? if_synth_exc_code_q : EXC_INSN_ACCESS_FAULT;
+  assign ifu_rsp_exc_tval2 = if_synth_err_q ? if_synth_tval2_q    : {(VELA_GPA_W-2){1'b0}};
 
   logic                         rename_fire;
   logic                         ibuf_deq_fire;
@@ -804,6 +866,7 @@ module vela_core_m2 #(
     .CFG_CONF_PRIO      (CFG_CONF_PRIO),
     .CFG_DFG_CRIT_V2    (CFG_DFG_CRIT_V2),
     .CFG_DUAL_LSU       (CFG_DUAL_LSU),
+    .CFG_UNIFIED_MEM_IQ (CFG_UNIFIED_MEM_IQ),
     .CFG_RN_DP_DECOUPLE   (CFG_RN_DP_DECOUPLE),
     .CFG_DQ_DEPTH         (CFG_DQ_DEPTH),
     .CFG_AFFINE_RENAME    (CFG_AFFINE_RENAME),
@@ -870,6 +933,9 @@ module vela_core_m2 #(
     .CFG_SPEC_LD_WAKE  (CFG_SPEC_LD_WAKE),
     .CFG_L1_HIT_PRED     (CFG_L1_HIT_PRED),
     .CFG_DUAL_LSU        (CFG_DUAL_LSU),
+    .CFG_UNIFIED_MEM_IQ  (CFG_UNIFIED_MEM_IQ),
+    .CFG_MEM_IQ_ENTRIES  (CFG_MEM_IQ_ENTRIES),
+    .CFG_ASYM_INT_IQ     (CFG_ASYM_INT_IQ),
     .CFG_OP_HAMMOCK_PRED (CFG_OP_HAMMOCK_PRED),
     .CFG_OP_DFG_FUSION   (CFG_OP_DFG_FUSION),
     .CFG_DFG_DEAD_ELIM   (CFG_DFG_DEAD_ELIM)
@@ -909,17 +975,21 @@ module vela_core_m2 #(
     .mem1_issue_o         (mem1_issue),
     .mem1_ftq_idx_o       (mem1_ftq_idx),
     .mem1_ftq_off_o       (mem1_ftq_off),
+    .mem_std_o            (mem_std),
     .rob_head_o           (rob_head),
     .mem_issue_ready_i    (mem_issue_ready),
     .mem_wb_i             (mem_wb),
     .mem1_issue_ready_i   (mem1_issue_ready),
     .mem1_wb_i            (mem1_wb),
+    .std_done_valid_i     (std_done_valid),
+    .std_done_rob_idx_i   (std_done_rob_idx),
     .sq_empty_i           (sq_empty),
     .mem_viol_valid_i     (mem_viol_valid),
     .mem_viol_rob_idx_i   (mem_viol_rob_idx),
     .mem_replay_o         (mem_replay),
     .mem_replay_pc_o      (mem_replay_pc),
     .commit_store_o       (commit_store),
+    .commit_store_cnt_o   (commit_store_cnt),
     .commit_sq_idx_o      (commit_sq_idx),
     .commit_load_o        (commit_load),
     .commit_load_cnt_o    (commit_load_cnt),
@@ -956,10 +1026,16 @@ module vela_core_m2 #(
     .CFG_STA_STD_SPLIT (CFG_STA_STD_SPLIT),
     .CFG_LD_PRIO_DRAIN (CFG_LD_PRIO_DRAIN),
     .CFG_MSHR_COALESCE (CFG_MSHR_COALESCE),
-    .CFG_PIPE_ST_DRAIN (CFG_PIPE_ST_DRAIN),
-    .CFG_L1D_BERTI     (CFG_L1D_BERTI),
+    .CFG_PIPE_ST_DRAIN     (CFG_PIPE_ST_DRAIN),
+    .CFG_NONBLOCK_ST_DRAIN (CFG_NONBLOCK_ST_DRAIN),
+    .CFG_WC_MSHR           (CFG_WC_MSHR),
+    .CFG_PTW_PWC           (CFG_PTW_PWC),
+    .CFG_STORE_SETS        (CFG_STORE_SETS),
+    .CFG_L1D_BERTI         (CFG_L1D_BERTI),
     .CFG_L1D_8BANK_XOR (CFG_L1D_8BANK_XOR),
-    .CFG_BERTI_V6      (CFG_BERTI_V6)
+    .CFG_DC_FAST_FILL  (CFG_DC_FAST_FILL),
+    .CFG_BERTI_V6      (CFG_BERTI_V6),
+    .CFG_BERTI_V7      (CFG_BERTI_V7)
   ) u_memblock (
     .clk_i                     (clk_i),
     .rst_ni                    (rst_ni),
@@ -978,8 +1054,12 @@ module vela_core_m2 #(
     .issue1_i                  (mem1_issue),
     .issue1_pc_i               (mem1_pc),
     .issue1_ready_o            (mem1_issue_ready),
+    .mem_std_i                 (mem_std),
+    .std_done_valid_o          (std_done_valid),
+    .std_done_rob_idx_o        (std_done_rob_idx),
     .rob_head_i                (rob_head),
     .commit_store_i            (commit_store),
+    .commit_store_cnt_i        (commit_store_cnt),
     .commit_sq_idx_i           (commit_sq_idx),
     .commit_load_i             (commit_load),
     .commit_load_cnt_i         (commit_load_cnt),
@@ -1097,6 +1177,6 @@ module vela_core_m2 #(
 
   wire unused_m2_ok = rename_ready ^ rename_fire ^ dec_pipe_v_q ^ (^dec_pipe_uop_q) ^
                       (^itlb_flags) ^ (^itlb_g_flags) ^ (^itlb_refill_gpa[1:0]) ^
-                      itlb1_hit_u ^ (^itlb1_ppn_u) ^ (^itlb1_flags_u) ^ (^itlb1_g_flags_u) ^ (^itlb1_pg_size_u) ^
+                      itlb1_hit ^ (^itlb1_ppn) ^ (^itlb1_flags) ^ (^itlb1_g_flags) ^ (^itlb1_pg_size) ^
                       (^cdb_wb) ^ (^wb_dig) ^ (^ftq_alloc_idx) ^ (^ftq_redir_start_pc) ^ (^ftq_redir_meta);
 endmodule

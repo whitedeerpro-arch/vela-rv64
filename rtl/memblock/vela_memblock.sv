@@ -27,7 +27,13 @@ module vela_memblock #(
   parameter bit CFG_PIPE_ST_DRAIN = 1'b1,
   parameter bit CFG_L1D_BERTI     = 1'b1,
   parameter bit CFG_L1D_8BANK_XOR = 1'b1,
-  parameter bit CFG_BERTI_V6      = 1'b1
+  parameter bit CFG_BERTI_V6          = 1'b1,
+  parameter bit CFG_BERTI_V7          = 1'b1,
+  parameter bit CFG_DC_FAST_FILL      = 1'b1,
+  parameter bit CFG_NONBLOCK_ST_DRAIN = 1'b1,
+  parameter bit CFG_WC_MSHR           = 1'b1,
+  parameter bit CFG_PTW_PWC           = 1'b1,
+  parameter bit CFG_STORE_SETS        = 1'b1
 ) (
   input  logic                                clk_i,
   input  logic                                rst_ni,
@@ -53,9 +59,15 @@ module vela_memblock #(
   input  logic [VELA_XLEN-1:0]                  issue1_pc_i,
   output logic                                issue1_ready_o,
 
+  // M17D1 Dedicated Store-Data-Only (STD) Channel (zero AGU0/AGU1/CDB contention!)
+  input  mem_std_t                            mem_std_i,
+  output logic                                std_done_valid_o,
+  output logic [VELA_ROB_W-1:0]                 std_done_rob_idx_o,
+
   // ROB Commit / Barrier / Speculative Replay Handshake
   input  logic [VELA_ROB_W-1:0]                 rob_head_i,
   input  logic                                commit_store_i,
+  input  logic [2:0]                          commit_store_cnt_i,
   input  logic [VELA_SQ_W-1:0]                  commit_sq_idx_i,
   input  logic                                commit_load_i,
   input  logic [2:0]                          commit_load_cnt_i,
@@ -136,8 +148,12 @@ module vela_memblock #(
   localparam logic [VELA_DC_TAG_W-1:0] TAG_LR_LOAD  = VELA_LQ_ENTRIES[VELA_DC_TAG_W-1:0] + {{(VELA_DC_TAG_W-1){1'b0}}, 1'b1};
   localparam logic [VELA_DC_TAG_W-1:0] TAG_AMO_RD   = VELA_LQ_ENTRIES[VELA_DC_TAG_W-1:0] + {{(VELA_DC_TAG_W-2){1'b0}}, 2'd2};
   localparam logic [VELA_DC_TAG_W-1:0] TAG_AMO_WR   = VELA_LQ_ENTRIES[VELA_DC_TAG_W-1:0] + {{(VELA_DC_TAG_W-2){1'b0}}, 2'd3};
-  localparam logic [VELA_DC_TAG_W-1:0] TAG_VPU      = VELA_LQ_ENTRIES[VELA_DC_TAG_W-1:0] + {{(VELA_DC_TAG_W-3){1'b0}}, 3'd4};
-  localparam logic [VELA_DC_TAG_W-1:0] TAG_PREFETCH = VELA_DC_TAG_PREF;
+  localparam logic [VELA_DC_TAG_W-1:0] TAG_VPU        = VELA_LQ_ENTRIES[VELA_DC_TAG_W-1:0] + {{(VELA_DC_TAG_W-3){1'b0}}, 3'd4};
+  localparam int ST_NB_SLOTS                        = 8;
+  localparam int ST_NB_W                            = 3;
+  localparam int ST_LINE_W                          = VELA_PADDR_W - VELA_LINE_OFF_W;
+  localparam logic [VELA_DC_TAG_W-1:0] TAG_ST_NB_BASE = VELA_LQ_ENTRIES[VELA_DC_TAG_W-1:0] + {{(VELA_DC_TAG_W-5){1'b0}}, 5'd16};
+  localparam logic [VELA_DC_TAG_W-1:0] TAG_PREFETCH   = VELA_DC_TAG_PREF;
 
   function automatic logic is_addr_mmio(input logic [VELA_PADDR_W-1:0] pa);
     logic in_ram, in_rom;
@@ -259,9 +275,24 @@ module vela_memblock #(
   logic                     lr_valid_q;
   logic [VELA_PADDR_W-1:0]    lr_paddr_q;
 
-  // 256 x 2-bit Store-Wait Table MDP (Memory Dependence Predictor)
+  // 256 x 2-bit Store-Wait Table MDP (Legacy) + Classic Store Sets (256x6b SSIT + 32x7b LFST)
   logic [255:0][1:0]        mdp_cnt_q;
   logic [13:0]              mdp_decay_cnt_q;
+
+  localparam int SS_SSID_N = 32;
+  localparam int SS_SSID_W = 5;
+  logic [255:0]             ssit_v_q;
+  logic [SS_SSID_W-1:0]     ssit_id_q   [0:255];
+  logic [SS_SSID_W-1:0]     ssit_alloc_q;
+  logic [15:0]              ssit_clr_cnt_q;
+  logic [SS_SSID_N-1:0]                lfst_v_q;
+  logic [SS_SSID_N-1:0][VELA_SQ_W-1:0]   lfst_sq_q;
+  logic [VELA_SQ_ENTRIES-1:0] sq_ssid_v_q;
+  logic [SS_SSID_W-1:0]     sq_ssid_q   [0:VELA_SQ_ENTRIES-1];
+  logic [7:0]               sq_pc_idx_q [0:VELA_SQ_ENTRIES-1];
+  logic [VELA_LQ_ENTRIES-1:0] lq_dep_v_q;
+  logic [VELA_SQ_W-1:0]       lq_dep_sq_q [0:VELA_LQ_ENTRIES-1];
+  logic [7:0]               lq_pc_idx_q [0:VELA_LQ_ENTRIES-1];
 
   // 16-entry PC-indexed Hardware Stride Prefetcher
   logic [15:0]              pref_valid_q;
@@ -685,10 +716,15 @@ module vela_memblock #(
   logic     dc_flushing;
   assign dc_flushing_o = dc_flushing;
 
-  vela_ptw_sv39 u_ptw (
+  vela_ptw_sv39 #(
+    .CFG_PTW_PWC (CFG_PTW_PWC)
+  ) u_ptw (
     .clk_i           (clk_i),
     .rst_ni          (rst_ni),
     .flush_i         (flush_i),
+    .sfence_valid_i  (trap_flush_i.sfence_valid),
+    .sfence_scope_i  (trap_flush_i.sfence_scope),
+    .sfence_v_mode_i (trap_flush_i.sfence_v_mode),
     .req_i           (ptw_req_c),
     .req_ready_o     (ptw_req_ready),
     .rsp_o           (ptw_rsp),
@@ -1229,15 +1265,32 @@ module vela_memblock #(
 
     older_st_addr_hit_nodata_c = ((stlf_nodata_mask_c & ld_bmask_c) != 8'h00);
 
-    // Pure-STLF fast bypass when all requested bytes are covered & no unresolved/pending-data older store!
-    stlf_full_hit_c = CFG_STLF_FAST && !older_st_unresolved_c && !older_st_addr_hit_nodata_c && !trans_is_mmio_c &&
-                      ((stlf_mask_c & ld_bmask_c) == ld_bmask_c) && (ld_bmask_c != 8'h00);
+    // Classic Store Sets (SSIT+LFST): wait ONLY for our specific predicted producer SQ entry
+    begin
+      logic                 ss_wait0;
+      logic [VELA_SQ_W-1:0]   dep0_sq;
+      logic [VELA_SQ_W:0]     dep0_pos;
+      dep0_sq = lq_dep_sq_q[issue_i.lq_idx];
+      if (dep0_sq >= sq_head_q[VELA_SQ_W-1:0]) dep0_pos = {sq_head_q[VELA_SQ_W], dep0_sq};
+      else                                   dep0_pos = {~sq_head_q[VELA_SQ_W], dep0_sq};
+      ss_wait0 = CFG_STORE_SETS && lq_dep_v_q[issue_i.lq_idx] &&
+                 sq_valid_q[dep0_sq] && !sq_addr_v_q[dep0_sq] &&
+                 ((dep0_pos - sq_head_q) < older_dist);
 
-    // Wait for older stores if:
-    //  - An older STA-resolved store overlaps our bytes and its STD data is not ready yet, OR
-    //  - An older store address is still unresolved AND (conservative mode, MDP predicts alias, or MMIO)
-    ld_must_wait_st_c = older_st_addr_hit_nodata_c ||
-                        (older_st_unresolved_c && (!CFG_MEM_SPEC_LD || mdp_predict_wait_c || trans_is_mmio_c));
+      // Pure-STLF fast bypass when all requested bytes are covered & no blocking unresolved older store!
+      stlf_full_hit_c = CFG_STLF_FAST && !older_st_addr_hit_nodata_c && !trans_is_mmio_c &&
+                        ((CFG_MEM_SPEC_LD && CFG_STORE_SETS) ? !ss_wait0 : !older_st_unresolved_c) &&
+                        ((stlf_mask_c & ld_bmask_c) == ld_bmask_c) && (ld_bmask_c != 8'h00);
+
+      // Wait for older stores if:
+      //  - An older STA-resolved store overlaps our bytes and its STD data is not ready yet, OR
+      //  - Store Sets predicts an exact unresolved producer store (or MMIO sees any unresolved older store), OR
+      //  - Legacy mode: any unresolved older store AND (conservative mode, MDP predicts wait, or MMIO)
+      ld_must_wait_st_c = older_st_addr_hit_nodata_c ||
+                          ((CFG_MEM_SPEC_LD && CFG_STORE_SETS)
+                           ? (ss_wait0 || (older_st_unresolved_c && trans_is_mmio_c))
+                           : (older_st_unresolved_c && (!CFG_MEM_SPEC_LD || mdp_predict_wait_c || trans_is_mmio_c)));
+    end
   end
 
   // Parallel SQ STLF + MDP Check for AGU1 (Port 1 Load-Only) + Same-Cycle AGU0 Older-Store Hazard Guard
@@ -1279,11 +1332,14 @@ module vela_memblock #(
       st0_pos_chk = {~sq_head_q[VELA_SQ_W], issue_i.sq_idx};
     end
 
-    // Exact 1-cycle ordering guard: if AGU0 fires an older Store on this exact cycle,
-    // replay AGU1 next cycle so it sees the Store's PA & data in SQ/STLF (zero race!).
+    // Exact PA-matched 1-cycle ordering guard (M17D1 v2): if AGU0 fires an older Store on
+    // this exact cycle, ONLY replay AGU1 when AGU0's PA is unresolved (!trans_ready_c) or
+    // overlaps the exact same 8B dword! Non-aliasing Store(AGU0) + Load(AGU1) fire together!
     agu1_blocked_by_st0_c = issue_i.valid && !flush_i && !issue_killed_now &&
                             issue_is_normal_st && !issue_is_std_only_c &&
-                            (older1_dist > (st0_pos_chk - sq_head_q));
+                            (older1_dist > (st0_pos_chk - sq_head_q)) &&
+                            (!trans_ready_c ||
+                             (trans_paddr_c[VELA_PADDR_W-1:3] == trans1_paddr_c[VELA_PADDR_W-1:3]));
 
     for (int off = 0; off < VELA_SQ_ENTRIES; off++) begin
       if (off[VELA_SQ_W:0] < older1_dist) begin
@@ -1315,17 +1371,33 @@ module vela_memblock #(
     end
 
     older_st1_addr_hit_nodata_c = ((stlf1_nodata_mask_c & ld1_bmask_c) != 8'h00);
-    stlf1_full_hit_c = CFG_STLF_FAST && !older_st1_unresolved_c && !older_st1_addr_hit_nodata_c &&
-                       !trans1_is_mmio_c && !agu1_blocked_by_st0_c &&
-                       ((stlf1_mask_c & ld1_bmask_c) == ld1_bmask_c) && (ld1_bmask_c != 8'h00);
-    ld1_must_wait_st_c = agu1_blocked_by_st0_c || older_st1_addr_hit_nodata_c ||
-                         (older_st1_unresolved_c && (!CFG_MEM_SPEC_LD || mdp1_predict_wait_c || trans1_is_mmio_c));
+    begin
+      logic                 ss_wait1;
+      logic [VELA_SQ_W-1:0]   dep1_sq;
+      logic [VELA_SQ_W:0]     dep1_pos;
+      dep1_sq = lq_dep_sq_q[issue1_i.lq_idx];
+      if (dep1_sq >= sq_head_q[VELA_SQ_W-1:0]) dep1_pos = {sq_head_q[VELA_SQ_W], dep1_sq};
+      else                                   dep1_pos = {~sq_head_q[VELA_SQ_W], dep1_sq};
+      ss_wait1 = CFG_STORE_SETS && lq_dep_v_q[issue1_i.lq_idx] &&
+                 sq_valid_q[dep1_sq] && !sq_addr_v_q[dep1_sq] &&
+                 ((dep1_pos - sq_head_q) < older1_dist);
+
+      stlf1_full_hit_c = CFG_STLF_FAST && !older_st1_addr_hit_nodata_c &&
+                         !trans1_is_mmio_c && !agu1_blocked_by_st0_c &&
+                         ((CFG_MEM_SPEC_LD && CFG_STORE_SETS) ? !ss_wait1 : !older_st1_unresolved_c) &&
+                         ((stlf1_mask_c & ld1_bmask_c) == ld1_bmask_c) && (ld1_bmask_c != 8'h00);
+      ld1_must_wait_st_c = agu1_blocked_by_st0_c || older_st1_addr_hit_nodata_c ||
+                           ((CFG_MEM_SPEC_LD && CFG_STORE_SETS)
+                            ? (ss_wait1 || (older_st1_unresolved_c && trans1_is_mmio_c))
+                            : (older_st1_unresolved_c && (!CFG_MEM_SPEC_LD || mdp1_predict_wait_c || trans1_is_mmio_c)));
+    end
   end
 
   // Memory-Order Violation Detection on normal Store or Vector Store address resolution:
   // Scan all valid & already-issued younger Loads in program order (oldest first!).
   logic                st_viol_found_c;
   logic [VELA_ROB_W-1:0] st_viol_rob_idx_c;
+  logic [VELA_LQ_W-1:0]  st_viol_lq_idx_c;
 
   always_comb begin
     logic [VELA_SQ_W:0]      st_pos;
@@ -1335,6 +1407,7 @@ module vela_memblock #(
 
     st_viol_found_c   = 1'b0;
     st_viol_rob_idx_c = {VELA_ROB_W{1'b0}};
+    st_viol_lq_idx_c  = {VELA_LQ_W{1'b0}};
     st_dw_pa          = {trans_paddr_c[VELA_PADDR_W-1:3], 3'b000};
     is_vstore_chk     = vmem_active_c && vmem_req_i.we;
     chk_wstrb         = is_vstore_chk ? vmem_wstrb_c : st_wstrb_c;
@@ -1368,6 +1441,7 @@ module vela_memblock #(
                 ((lq_pay_q[li].ld_bmask & chk_wstrb) != 8'h00)) begin
               st_viol_found_c   = 1'b1;
               st_viol_rob_idx_c = lq_pay_q[li].rob_idx;
+              st_viol_lq_idx_c  = li;
             end
           end
         end
@@ -1409,6 +1483,7 @@ module vela_memblock #(
   logic                  dc_pref_red;
   logic                  berti_pref_valid;
   logic [VELA_PADDR_W-1:0] berti_pref_paddr;
+  logic                  berti_pref_vc;
 
   vela_dcache #(
     .SETS              (VELA_DCACHE_SETS),
@@ -1418,7 +1493,9 @@ module vela_memblock #(
     .CFG_MSHR_COALESCE (CFG_MSHR_COALESCE),
     .CFG_PIPE_ST_DRAIN (CFG_PIPE_ST_DRAIN),
     .CFG_L1D_8BANK_XOR (CFG_L1D_8BANK_XOR),
-    .CFG_BERTI_V6      (CFG_BERTI_V6)
+    .CFG_BERTI_V6      (CFG_BERTI_V6),
+    .CFG_DC_FAST_FILL  (CFG_DC_FAST_FILL),
+    .CFG_WC_MSHR       (CFG_WC_MSHR)
   ) u_dcache (
     .clk_i            (clk_i),
     .rst_ni           (rst_ni),
@@ -1484,7 +1561,13 @@ module vela_memblock #(
   logic [7:0]            amo_new_wstrb_q;
   logic                  amo_is_lr_q;
 
-  logic                  st_drain_busy_q;
+  logic                        st_drain_busy_q;
+  logic [VELA_SQ_W:0]            sq_drain_ptr_q;
+  logic [VELA_SQ_ENTRIES-1:0]    sq_done_q;
+  logic [ST_NB_SLOTS-1:0]      st_nb_busy_q;
+  logic                        st_nb_mmio_q;
+  logic [VELA_SQ_W-1:0]          st_nb_sq_idx_q [0:ST_NB_SLOTS-1];
+  logic [ST_LINE_W-1:0]        st_nb_line_q   [0:ST_NB_SLOTS-1];
 
   // Immediate WB buffers (Port 0 & Port 1: hold Fault/Pure-STLF/Store WB if dc_rsp wins CDB)
   logic                     imm_wb_valid_q;
@@ -1495,31 +1578,113 @@ module vela_memblock #(
   cdb_wb_t                  imm_wb1_q;
   logic [VELA_BR_MASK_W-1:0]  imm_wb1_bmask_q;
 
+  logic                      st_any_inflight_c;
+  assign st_any_inflight_c = CFG_NONBLOCK_ST_DRAIN
+                             ? (st_nb_busy_q != {ST_NB_SLOTS{1'b0}})
+                             : st_drain_busy_q;
+
   // sq_empty_o: no committed stores still draining AND no active store drain in D$
   always_comb begin
     logic any_comm;
-    any_comm = st_drain_busy_q;
+    any_comm = st_any_inflight_c || (CFG_NONBLOCK_ST_DRAIN && (sq_head_q != sq_drain_ptr_q));
     for (int i = 0; i < VELA_SQ_ENTRIES; i++) begin
       if (sq_valid_q[i] && sq_comm_q[i]) any_comm = 1'b1;
     end
     sq_empty_o = !any_comm;
   end
 
-  logic             st_drain_done_now_c;
-  logic [VELA_SQ_W:0] st_drain_ptr_c;
-  logic             head_store_ready_c;
+  // Load-Priority + SQ High-Watermark Store Drain (CFG_LD_PRIO_DRAIN)
+  localparam int SQ_HIGH_WM = (VELA_SQ_ENTRIES * 5) / 8;
+  logic sq_drain_urgent_c;
+  assign sq_drain_urgent_c = (sq_used >= SQ_HIGH_WM[VELA_SQ_W:0]) || vmem_active_c ||
+                             (issue_i.valid && (issue_is_lr || issue_is_sc || issue_is_amo || issue_i.is_serial));
 
-  assign st_drain_done_now_c = CFG_PIPE_ST_DRAIN && st_drain_busy_q &&
+  // Non-Blocking 8-Slot Store Drain Scoreboard (matches 8 L1D MSHRs; reserves 2 MSHRs for demand loads unless urgent)
+  logic                      st_nb_rsp_hit_c;
+  logic [VELA_DC_TAG_W-1:0]    st_nb_rsp_diff_c;
+  logic [ST_NB_W-1:0]        st_nb_rsp_slot_c;
+  logic [ST_NB_SLOTS-1:0]    st_nb_busy_eff_c;
+  logic [ST_NB_W:0]          st_nb_busy_cnt_c;
+  logic                      st_nb_has_free_c;
+  logic [ST_NB_W-1:0]        st_nb_alloc_slot_c;
+  logic                      st_nb_line_haz_c;
+  logic                      st_nb_is_mmio_c;
+  logic                      st_nb_ready_c;
+
+  assign st_nb_rsp_hit_c  = CFG_NONBLOCK_ST_DRAIN && dc_rsp_valid &&
+                            (dc_rsp_tag >= TAG_ST_NB_BASE) &&
+                            (dc_rsp_tag < (TAG_ST_NB_BASE + {{(VELA_DC_TAG_W-4){1'b0}}, 4'd8}));
+  assign st_nb_rsp_diff_c = dc_rsp_tag - TAG_ST_NB_BASE;
+  assign st_nb_rsp_slot_c = st_nb_rsp_diff_c[ST_NB_W-1:0];
+  assign st_nb_busy_eff_c = st_nb_busy_q &
+                            ~(st_nb_rsp_hit_c ? ({{(ST_NB_SLOTS-1){1'b0}}, 1'b1} << st_nb_rsp_slot_c)
+                                              : {ST_NB_SLOTS{1'b0}});
+
+  always_comb begin
+    logic [VELA_SQ_W-1:0]   nb_idx;
+    logic [ST_LINE_W-1:0] nb_line;
+    logic [ST_NB_W:0]     bcnt;
+    logic                 found_free;
+    logic [ST_NB_W-1:0]   free_s;
+    logic                 lhaz;
+
+    nb_idx          = sq_drain_ptr_q[VELA_SQ_W-1:0];
+    nb_line         = sq_pay_q[nb_idx].paddr[VELA_PADDR_W-1:VELA_LINE_OFF_W];
+    st_nb_is_mmio_c = !is_addr_ram(sq_pay_q[nb_idx].paddr);
+
+    bcnt       = {(ST_NB_W+1){1'b0}};
+    found_free = 1'b0;
+    free_s     = {ST_NB_W{1'b0}};
+    lhaz       = 1'b0;
+    for (int s = 0; s < ST_NB_SLOTS; s++) begin
+      if (st_nb_busy_eff_c[s]) begin
+        bcnt = bcnt + {{ST_NB_W{1'b0}}, 1'b1};
+        if (st_nb_line_q[s] == nb_line) begin
+          lhaz = 1'b1;
+        end
+      end else if (!found_free) begin
+        found_free = 1'b1;
+        free_s     = s[ST_NB_W-1:0];
+      end
+    end
+
+    st_nb_busy_cnt_c   = bcnt;
+    st_nb_has_free_c   = found_free && (bcnt < ((sq_drain_urgent_c || (CFG_WC_MSHR && lhaz)) ? 4'd8 : 4'd6));
+    st_nb_alloc_slot_c = free_s;
+    st_nb_line_haz_c   = lhaz;
+    st_nb_ready_c      = !flush_i && !st_nb_mmio_q && st_nb_has_free_c &&
+                         (sq_drain_ptr_q != sq_tail_q) &&
+                         sq_valid_q[nb_idx] &&
+                         sq_comm_q[nb_idx] &&
+                         sq_addr_v_q[nb_idx] &&
+                         sq_data_v_q[nb_idx] &&
+                         (!st_nb_line_haz_c || (CFG_WC_MSHR && !st_nb_is_mmio_c)) &&
+                         (!st_nb_is_mmio_c || (st_nb_busy_q == {ST_NB_SLOTS{1'b0}}));
+  end
+
+  logic                    st_drain_done_now_c;
+  logic [VELA_SQ_W:0]        st_drain_ptr_c;
+  logic [VELA_DC_TAG_W-1:0]  st_drain_tag_c;
+  logic                    head_store_ready_c;
+
+  assign st_drain_done_now_c = !CFG_NONBLOCK_ST_DRAIN && CFG_PIPE_ST_DRAIN && st_drain_busy_q &&
                                dc_rsp_valid && (dc_rsp_tag == TAG_ST_DRAIN);
-  assign st_drain_ptr_c      = st_drain_done_now_c
-                               ? (sq_head_q + {{VELA_SQ_W{1'b0}}, 1'b1})
-                               : sq_head_q;
-  assign head_store_ready_c  = !flush_i && (!st_drain_busy_q || st_drain_done_now_c) &&
-                               (st_drain_ptr_c != sq_tail_q) &&
-                               sq_valid_q[st_drain_ptr_c[VELA_SQ_W-1:0]] &&
-                               sq_comm_q[st_drain_ptr_c[VELA_SQ_W-1:0]] &&
-                               sq_addr_v_q[st_drain_ptr_c[VELA_SQ_W-1:0]] &&
-                               sq_data_v_q[st_drain_ptr_c[VELA_SQ_W-1:0]];
+  assign st_drain_ptr_c      = CFG_NONBLOCK_ST_DRAIN
+                               ? sq_drain_ptr_q
+                               : (st_drain_done_now_c
+                                  ? (sq_head_q + {{VELA_SQ_W{1'b0}}, 1'b1})
+                                  : sq_head_q);
+  assign st_drain_tag_c      = CFG_NONBLOCK_ST_DRAIN
+                               ? (TAG_ST_NB_BASE + {{(VELA_DC_TAG_W-ST_NB_W){1'b0}}, st_nb_alloc_slot_c})
+                               : TAG_ST_DRAIN;
+  assign head_store_ready_c  = CFG_NONBLOCK_ST_DRAIN
+                               ? st_nb_ready_c
+                               : (!flush_i && (!st_drain_busy_q || st_drain_done_now_c) &&
+                                  (st_drain_ptr_c != sq_tail_q) &&
+                                  sq_valid_q[st_drain_ptr_c[VELA_SQ_W-1:0]] &&
+                                  sq_comm_q[st_drain_ptr_c[VELA_SQ_W-1:0]] &&
+                                  sq_addr_v_q[st_drain_ptr_c[VELA_SQ_W-1:0]] &&
+                                  sq_data_v_q[st_drain_ptr_c[VELA_SQ_W-1:0]]);
 
   // Does current issue need D$ access vs immediate WB?
   logic issue_needs_imm_wb_c;
@@ -1530,22 +1695,18 @@ module vela_memblock #(
   assign issue_mmio_ld_blocked_c = issue_is_normal_ld && trans_is_mmio_c &&
                                    ((issue_i.rob_idx != rob_head_i) || !sq_empty_o);
 
-  assign issue_needs_imm_wb_c = (!issue_is_sta_only_c) && (
-                                  trans_fault_c || issue_is_normal_st ||
+  assign issue_needs_imm_wb_c = trans_fault_c ||
+                                ((!issue_is_sta_only_c) && (
+                                  issue_is_normal_st ||
                                   (issue_is_normal_ld && stlf_full_hit_c) ||
                                   (issue_is_sc && !(lr_valid_q && (lr_paddr_q == trans_paddr_c)))
-                                );
+                                ));
 
   assign issue_needs_dcache_ld_c = !trans_fault_c && issue_is_normal_ld && !stlf_full_hit_c;
 
-  // Load-Priority + SQ High-Watermark Store Drain (CFG_LD_PRIO_DRAIN)
-  logic sq_drain_urgent_c;
   logic demand_ld_wants_dc_c;
   logic st_drain_beats_ld_c;
 
-  localparam int SQ_HIGH_WM = (VELA_SQ_ENTRIES * 5) / 8;
-  assign sq_drain_urgent_c    = (sq_used >= SQ_HIGH_WM[VELA_SQ_W:0]) ||
-                                (issue_i.valid && (issue_is_lr || issue_is_sc || issue_is_amo || issue_i.is_serial));
   assign demand_ld_wants_dc_c = issue_i.valid && !flush_i && !issue_killed_now && trans_ready_c &&
                                 issue_needs_dcache_ld_c && (amo_st_q == AMO_IDLE) &&
                                 !ld_must_wait_st_c && !issue_mmio_ld_blocked_c &&
@@ -1559,8 +1720,8 @@ module vela_memblock #(
   always_comb begin
     issue_can_fire_c = 1'b0;
     if (issue_i.valid && !vmem_active_c && !vmem_wait_dc_q && !flush_i && !issue_killed_now && trans_ready_c) begin
-      if (issue_is_sta_only_c) begin
-        // STA-only never uses D$ and defers ROB WB to STD completion
+      if (issue_is_sta_only_c && !trans_fault_c) begin
+        // Non-faulting STA-only never uses D$ or imm_wb; ROB completion happens on STD!
         issue_can_fire_c = (amo_st_q == AMO_IDLE);
       end else if (issue_needs_imm_wb_c) begin
         // Immediate WB ops can fire back-to-back (1.0 op/cyc) whenever imm_wb_valid_q is empty
@@ -1581,8 +1742,10 @@ module vela_memblock #(
           issue_can_fire_c = dc_req_ready;
         end
       end else begin
-        // Serialized LR / SC-success / AMO: wait for AMO idle, no store drain, and D$ ready
-        if ((amo_st_q == AMO_IDLE) && !head_store_ready_c && (lq_inflight_q == {VELA_LQ_ENTRIES{1'b0}})) begin
+        // Serialized LR / SC-success / AMO: wait for AMO idle, all committed stores drained, and D$ ready
+        if ((amo_st_q == AMO_IDLE) && !head_store_ready_c && !st_any_inflight_c &&
+            (!CFG_NONBLOCK_ST_DRAIN || (sq_head_q == sq_drain_ptr_q)) &&
+            (lq_inflight_q == {VELA_LQ_ENTRIES{1'b0}})) begin
           issue_can_fire_c = dc_req_ready;
         end
       end
@@ -1654,7 +1817,8 @@ module vela_memblock #(
   // Coherent Vector LSU Eligibility & Response Mux (shares Port 0 D-TLB/PTW + L1 D$!)
   logic vmem_wants_dc_c;
   assign vmem_wants_dc_c  = vmem_active_c && trans_ready_c && !trans_fault_c &&
-                            (amo_st_q == AMO_IDLE) && !head_store_ready_c &&
+                            (amo_st_q == AMO_IDLE) && !head_store_ready_c && !st_any_inflight_c &&
+                            (!CFG_NONBLOCK_ST_DRAIN || (sq_head_q == sq_drain_ptr_q)) &&
                             (!vmem_req_i.we || (lq_inflight_q == {VELA_LQ_ENTRIES{1'b0}}));
   assign vmem_can_fire_c  = (vmem_active_c && trans_ready_c && trans_fault_c) || vmem_send_dc_c;
   assign vmem_req_ready_o = vmem_can_fire_c;
@@ -1710,7 +1874,7 @@ module vela_memblock #(
       dc_req_paddr_c     = sq_pay_q[st_drain_ptr_c[VELA_SQ_W-1:0]].paddr;
       dc_req_wdata_c     = sq_pay_q[st_drain_ptr_c[VELA_SQ_W-1:0]].wdata;
       dc_req_wstrb_c     = sq_pay_q[st_drain_ptr_c[VELA_SQ_W-1:0]].wstrb;
-      dc_req_tag_c       = TAG_ST_DRAIN;
+      dc_req_tag_c       = st_drain_tag_c;
       dc_send_st_drain_c = dc_req_ready;
     end else if (vmem_wants_dc_c) begin
       dc_req_valid_c    = 1'b1;
@@ -1762,40 +1926,57 @@ module vela_memblock #(
       dc_req_paddr_c     = sq_pay_q[st_drain_ptr_c[VELA_SQ_W-1:0]].paddr;
       dc_req_wdata_c     = sq_pay_q[st_drain_ptr_c[VELA_SQ_W-1:0]].wdata;
       dc_req_wstrb_c     = sq_pay_q[st_drain_ptr_c[VELA_SQ_W-1:0]].wstrb;
-      dc_req_tag_c       = TAG_ST_DRAIN;
+      dc_req_tag_c       = st_drain_tag_c;
       dc_send_st_drain_c = dc_req_ready;
     end else if (CFG_DCACHE_PREF && !flush_i && !dc_flushing &&
                  (CFG_L1D_BERTI ? berti_pref_valid : (pref_pend_valid_q && dc_mshr_pref_ok))) begin
       dc_req_valid_c    = 1'b1;
       dc_req_we_c       = 1'b0;
       dc_req_paddr_c    = CFG_L1D_BERTI ? berti_pref_paddr : {pref_pend_pa_q[VELA_PADDR_W-1:3], 3'b000};
-      dc_req_va_color_c = dc_req_paddr_c[12];
+      dc_req_va_color_c = CFG_L1D_BERTI ? berti_pref_vc : dc_req_paddr_c[12];
       dc_req_tag_c      = TAG_PREFETCH;
       dc_send_pref_c    = dc_req_ready;
     end
   end
 
-  // Berti-Style Timely Local-Delta L1D Hardware Prefetcher (S0-timely + v6 4-wire closed-loop feedback)
+  // Berti-Style Timely Local-Delta L1D Hardware Prefetcher (v7: VA-color safe + Dual-LSU fair RR!)
+  logic                  berti_rr_q;
+  logic                  berti_ld0_tr_c;
+  logic                  berti_ld1_tr_c;
+  logic                  berti_st0_tr_c;
   logic                  berti_train_v_c;
   logic [VELA_XLEN-1:0]    berti_train_pc_c;
   logic [VELA_PADDR_W-1:0] berti_train_pa_c;
+  logic                  berti_train_vc_c;
 
   always_comb begin
+    berti_ld0_tr_c   = issue_can_fire_c && !trans_fault_c && issue_is_normal_ld && is_addr_ram(trans_paddr_c);
+    berti_ld1_tr_c   = issue1_can_fire_c && !trans1_fault_c && is_addr_ram(trans1_paddr_c);
+    berti_st0_tr_c   = issue_can_fire_c && !trans_fault_c && issue_is_normal_st && is_addr_ram(trans_paddr_c);
     berti_train_v_c  = 1'b0;
     berti_train_pc_c = {VELA_XLEN{1'b0}};
     berti_train_pa_c = {VELA_PADDR_W{1'b0}};
-    if (issue_can_fire_c && !trans_fault_c && issue_is_normal_ld && is_addr_ram(trans_paddr_c)) begin
+    berti_train_vc_c = 1'b0;
+    if (berti_ld0_tr_c && berti_ld1_tr_c && CFG_BERTI_V7) begin
+      berti_train_v_c  = 1'b1;
+      berti_train_pc_c = berti_rr_q ? issue1_pc_i   : issue_pc_i;
+      berti_train_pa_c = berti_rr_q ? trans1_paddr_c : trans_paddr_c;
+      berti_train_vc_c = berti_rr_q ? ea1_c[12]     : ea_c[12];
+    end else if (berti_ld0_tr_c) begin
       berti_train_v_c  = 1'b1;
       berti_train_pc_c = issue_pc_i;
       berti_train_pa_c = trans_paddr_c;
-    end else if (issue1_can_fire_c && !trans1_fault_c && is_addr_ram(trans1_paddr_c)) begin
+      berti_train_vc_c = ea_c[12];
+    end else if (berti_ld1_tr_c) begin
       berti_train_v_c  = 1'b1;
       berti_train_pc_c = issue1_pc_i;
       berti_train_pa_c = trans1_paddr_c;
-    end else if (issue_can_fire_c && !trans_fault_c && issue_is_normal_st && is_addr_ram(trans_paddr_c)) begin
+      berti_train_vc_c = ea1_c[12];
+    end else if (berti_st0_tr_c) begin
       berti_train_v_c  = 1'b1;
       berti_train_pc_c = issue_pc_i;
       berti_train_pa_c = trans_paddr_c;
+      berti_train_vc_c = ea_c[12];
     end
   end
 
@@ -1803,27 +1984,31 @@ module vela_memblock #(
     if (CFG_DCACHE_PREF && CFG_L1D_BERTI) begin : gen_l1d_berti
       vela_l1d_berti #(
         .LINE_BYTES   (VELA_LINE_BYTES),
-        .CFG_BERTI_V6 (CFG_BERTI_V6)
+        .CFG_BERTI_V6 (CFG_BERTI_V6),
+        .CFG_BERTI_V7 (CFG_BERTI_V7)
       ) u_berti (
-        .clk_i          (clk_i),
-        .rst_ni         (rst_ni),
-        .flush_i        (flush_i),
-        .fence_flush_i  (trap_flush_i.fencei_valid || trap_flush_i.sfence_valid),
-        .train_valid_i  (berti_train_v_c),
-        .train_pc_i     (berti_train_pc_c),
-        .train_paddr_i  (berti_train_pa_c),
-        .dem_miss_i     (dc_dem_miss),
-        .pref_useful_i  (dc_pref_useful),
-        .pref_doa_i     (dc_pref_doa),
-        .pref_red_i     (dc_pref_red),
-        .mshr_pref_ok_i (dc_mshr_pref_ok),
-        .pref_valid_o   (berti_pref_valid),
-        .pref_paddr_o   (berti_pref_paddr),
-        .pref_ready_i   (dc_send_pref_c)
+        .clk_i            (clk_i),
+        .rst_ni           (rst_ni),
+        .flush_i          (flush_i),
+        .fence_flush_i    (trap_flush_i.fencei_valid || trap_flush_i.sfence_valid),
+        .train_valid_i    (berti_train_v_c),
+        .train_pc_i       (berti_train_pc_c),
+        .train_paddr_i    (berti_train_pa_c),
+        .train_va_color_i (berti_train_vc_c),
+        .dem_miss_i       (dc_dem_miss),
+        .pref_useful_i    (dc_pref_useful),
+        .pref_doa_i       (dc_pref_doa),
+        .pref_red_i       (dc_pref_red),
+        .mshr_pref_ok_i   (dc_mshr_pref_ok),
+        .pref_valid_o     (berti_pref_valid),
+        .pref_paddr_o     (berti_pref_paddr),
+        .pref_va_color_o  (berti_pref_vc),
+        .pref_ready_i     (dc_send_pref_c)
       );
     end else begin : gen_no_berti
       assign berti_pref_valid = 1'b0;
       assign berti_pref_paddr = {VELA_PADDR_W{1'b0}};
+      assign berti_pref_vc    = 1'b0;
     end
   endgenerate
 
@@ -1981,6 +2166,199 @@ module vela_memblock #(
   assign cnt_pref_issued_o = cnt_pref_issued_q;
 
   // --------------------------------------------------------------------------
+  // 7b. Store Sets (SSIT + LFST) Combinational Dispatch Chaining & Updates
+  // --------------------------------------------------------------------------
+  logic                                  ss_st_addr_res_c;
+  logic                                  ss_viol_train_c;
+  logic [SS_SSID_N-1:0]                  ss_lfst_v_d;
+  logic [SS_SSID_N-1:0][VELA_SQ_W-1:0]     ss_lfst_sq_d;
+  logic [VELA_DISPATCH_W-1:0]              ss_disp_ld_v_c;
+  logic [VELA_DISPATCH_W-1:0][VELA_SQ_W-1:0] ss_disp_ld_sq_c;
+  logic [VELA_DISPATCH_W-1:0]              ss_disp_st_v_c;
+  logic [VELA_DISPATCH_W-1:0][SS_SSID_W-1:0] ss_disp_st_id_c;
+
+  assign ss_st_addr_res_c = CFG_MEM_SPEC_LD && CFG_STORE_SETS &&
+                            issue_can_fire_c && !trans_fault_c &&
+                            (issue_is_normal_st || issue_is_sta_only_c) && !issue_is_std_only_c;
+  assign ss_viol_train_c  = ss_st_addr_res_c && st_viol_found_c;
+
+  always_comb begin
+    logic [VELA_SQ_W:0] st_cur;
+    ss_lfst_v_d  = lfst_v_q;
+    ss_lfst_sq_d = lfst_sq_q;
+    ss_disp_ld_v_c  = {VELA_DISPATCH_W{1'b0}};
+    ss_disp_ld_sq_c = '0;
+    ss_disp_st_v_c  = {VELA_DISPATCH_W{1'b0}};
+    ss_disp_st_id_c = '0;
+
+    // Clear LFST entry when its tracked Store resolves its address
+    if (ss_st_addr_res_c && sq_ssid_v_q[issue_i.sq_idx]) begin
+      logic [SS_SSID_W-1:0] res_id;
+      res_id = sq_ssid_q[issue_i.sq_idx];
+      if (ss_lfst_v_d[res_id] && (ss_lfst_sq_d[res_id] == issue_i.sq_idx)) begin
+        ss_lfst_v_d[res_id] = 1'b0;
+      end
+    end
+
+    // In-order 4-wide dispatch SSIT lookup + intra-bundle LFST chaining
+    st_cur = sq_tail_q;
+    if (CFG_MEM_SPEC_LD && CFG_STORE_SETS && !flush_i && !(br_redir_i.valid && br_redir_i.mispred)) begin
+      for (int d = 0; d < VELA_DISPATCH_W; d++) begin
+        if (alloc_i[d].valid && alloc_i[d].is_load) begin
+          logic                 lv;
+          logic [SS_SSID_W-1:0] lid;
+          lv  = ssit_v_q[alloc_i[d].pc_idx];
+          lid = ssit_id_q[alloc_i[d].pc_idx];
+          if (lv && ss_lfst_v_d[lid]) begin
+            ss_disp_ld_v_c[d]  = 1'b1;
+            ss_disp_ld_sq_c[d] = ss_lfst_sq_d[lid];
+          end
+        end
+        if (alloc_i[d].valid && alloc_i[d].is_store) begin
+          logic                 sv;
+          logic [SS_SSID_W-1:0] sid;
+          sv  = ssit_v_q[alloc_i[d].pc_idx];
+          sid = ssit_id_q[alloc_i[d].pc_idx];
+          ss_disp_st_v_c[d]  = sv;
+          ss_disp_st_id_c[d] = sid;
+          if (sv) begin
+            ss_lfst_v_d[sid]  = 1'b1;
+            ss_lfst_sq_d[sid] = st_cur[VELA_SQ_W-1:0];
+          end
+          st_cur = st_cur + {{VELA_SQ_W{1'b0}}, 1'b1};
+        end
+      end
+    end
+  end
+
+  // Store Sets Sequential Control (Resettable valid/alloc/clear state)
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      ssit_v_q       <= 256'd0;
+      ssit_alloc_q   <= {SS_SSID_W{1'b0}};
+      ssit_clr_cnt_q <= 16'd0;
+      lfst_v_q       <= {SS_SSID_N{1'b0}};
+      sq_ssid_v_q    <= {VELA_SQ_ENTRIES{1'b0}};
+      lq_dep_v_q     <= {VELA_LQ_ENTRIES{1'b0}};
+    end else if (CFG_MEM_SPEC_LD && CFG_STORE_SETS) begin
+      ssit_clr_cnt_q <= ssit_clr_cnt_q + 16'd1;
+      if (ssit_clr_cnt_q == 16'hFFFF) begin
+        ssit_v_q <= 256'd0;
+        lfst_v_q <= {SS_SSID_N{1'b0}};
+      end else begin
+        if (flush_i || (br_redir_i.valid && br_redir_i.mispred)) begin
+          lfst_v_q <= {SS_SSID_N{1'b0}};
+        end else begin
+          lfst_v_q <= ss_lfst_v_d;
+        end
+
+        // Exact (Store PC, Load PC) Chrysos & Emer SSIT training on violation
+        if (ss_viol_train_c && !flush_i) begin
+          logic [7:0]           v_st_pc, v_ld_pc;
+          logic                 st_v, ld_v;
+          v_st_pc = sq_pc_idx_q[issue_i.sq_idx];
+          v_ld_pc = lq_pc_idx_q[st_viol_lq_idx_c];
+          st_v    = ssit_v_q[v_st_pc];
+          ld_v    = ssit_v_q[v_ld_pc];
+          if (!st_v && !ld_v) begin
+            ssit_v_q[v_st_pc] <= 1'b1;
+            ssit_v_q[v_ld_pc] <= 1'b1;
+            ssit_alloc_q      <= ssit_alloc_q + {{(SS_SSID_W-1){1'b0}}, 1'b1};
+          end else if (!st_v) begin
+            ssit_v_q[v_st_pc] <= 1'b1;
+          end else if (!ld_v) begin
+            ssit_v_q[v_ld_pc] <= 1'b1;
+          end
+        end
+      end
+
+      // Per-LQ dep_v & Per-SQ ssid_v dispatch stamping
+      if (!flush_i && !(br_redir_i.valid && br_redir_i.mispred)) begin
+        logic [VELA_LQ_W-1:0] lt_ss;
+        logic [VELA_SQ_W:0]   st_ss;
+        lt_ss = lq_tail_q;
+        st_ss = sq_tail_q;
+        for (int d = 0; d < VELA_DISPATCH_W; d++) begin
+          if (alloc_i[d].valid && alloc_i[d].is_load) begin
+            lq_dep_v_q[lt_ss] <= ss_disp_ld_v_c[d];
+            lt_ss = lq_add(lt_ss, {{(VELA_LQ_W-1){1'b0}}, 1'b1});
+          end
+          if (alloc_i[d].valid && alloc_i[d].is_store) begin
+            sq_ssid_v_q[st_ss[VELA_SQ_W-1:0]] <= ss_disp_st_v_c[d];
+            st_ss = st_ss + {{VELA_SQ_W{1'b0}}, 1'b1};
+          end
+        end
+      end
+    end
+  end
+
+  // Store Sets Unreset Payload Arrays (SSIT IDs, LFST SQ pointers, LQ/SQ PC indices)
+  always_ff @(posedge clk_i) begin
+    if (CFG_MEM_SPEC_LD && CFG_STORE_SETS) begin
+      if (!flush_i && !(br_redir_i.valid && br_redir_i.mispred)) begin
+        logic [VELA_LQ_W-1:0] lt_ss;
+        logic [VELA_SQ_W:0]   st_ss;
+        lfst_sq_q <= ss_lfst_sq_d;
+        lt_ss = lq_tail_q;
+        st_ss = sq_tail_q;
+        for (int d = 0; d < VELA_DISPATCH_W; d++) begin
+          if (alloc_i[d].valid && alloc_i[d].is_load) begin
+            lq_pc_idx_q[lt_ss] <= alloc_i[d].pc_idx;
+            lq_dep_sq_q[lt_ss] <= ss_disp_ld_sq_c[d];
+            lt_ss = lq_add(lt_ss, {{(VELA_LQ_W-1){1'b0}}, 1'b1});
+          end
+          if (alloc_i[d].valid && alloc_i[d].is_store) begin
+            sq_pc_idx_q[st_ss[VELA_SQ_W-1:0]] <= alloc_i[d].pc_idx;
+            sq_ssid_q[st_ss[VELA_SQ_W-1:0]]   <= ss_disp_st_id_c[d];
+            st_ss = st_ss + {{VELA_SQ_W{1'b0}}, 1'b1};
+          end
+        end
+      end
+
+      if (ss_viol_train_c && !flush_i && (ssit_clr_cnt_q != 16'hFFFF)) begin
+        logic [7:0]           v_st_pc, v_ld_pc;
+        logic                 st_v, ld_v;
+        logic [SS_SSID_W-1:0] st_id, ld_id;
+        v_st_pc = sq_pc_idx_q[issue_i.sq_idx];
+        v_ld_pc = lq_pc_idx_q[st_viol_lq_idx_c];
+        st_v    = ssit_v_q[v_st_pc];
+        ld_v    = ssit_v_q[v_ld_pc];
+        st_id   = ssit_id_q[v_st_pc];
+        ld_id   = ssit_id_q[v_ld_pc];
+        if (!st_v && !ld_v) begin
+          ssit_id_q[v_st_pc] <= ssit_alloc_q;
+          ssit_id_q[v_ld_pc] <= ssit_alloc_q;
+        end else if (!st_v) begin
+          ssit_id_q[v_st_pc] <= ld_id;
+        end else if (!ld_v) begin
+          ssit_id_q[v_ld_pc] <= st_id;
+        end else if (st_id < ld_id) begin
+          ssit_id_q[v_ld_pc] <= st_id;
+        end else if (ld_id < st_id) begin
+          ssit_id_q[v_st_pc] <= ld_id;
+        end
+      end
+    end
+  end
+
+  // Dedicated STD-only Channel (M17D1): zero AGU0/AGU1/CDB contention
+  logic                        std_killed_now_c;
+  logic                        std_fire_c;
+  logic [63:0]                 std_wdata_c;
+  logic                        std_done_valid_q;
+  logic [VELA_ROB_W-1:0]         std_done_rob_idx_q;
+  logic [VELA_BR_MASK_W-1:0]     std_done_bmask_q;
+
+  assign std_killed_now_c   = br_redir_i.valid && br_redir_i.mispred &&
+                              ((mem_std_i.br_dep_mask & br_redir_i.chkpt_mask) != {VELA_BR_MASK_W{1'b0}});
+  assign std_fire_c         = CFG_STA_STD_SPLIT && mem_std_i.valid && !flush_i && !std_killed_now_c;
+  assign std_wdata_c        = mem_std_i.store_val << {sq_pay_q[mem_std_i.sq_idx].ea_off, 3'b000};
+  assign std_done_valid_o   = std_done_valid_q && !flush_i &&
+                              !(br_redir_i.valid && br_redir_i.mispred &&
+                                ((std_done_bmask_q & br_redir_i.chkpt_mask) != {VELA_BR_MASK_W{1'b0}}));
+  assign std_done_rob_idx_o = std_done_rob_idx_q;
+
+  // --------------------------------------------------------------------------
   // 8. Sequential Control & State Updates (Resettable Control Only)
   // --------------------------------------------------------------------------
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -2013,36 +2391,48 @@ module vela_memblock #(
       amo_st_q            <= AMO_IDLE;
       amo_is_lr_q         <= 1'b0;
       st_drain_busy_q     <= 1'b0;
+      sq_drain_ptr_q      <= {(VELA_SQ_W+1){1'b0}};
+      sq_done_q           <= {VELA_SQ_ENTRIES{1'b0}};
+      st_nb_busy_q        <= {ST_NB_SLOTS{1'b0}};
+      st_nb_mmio_q        <= 1'b0;
       imm_wb_valid_q      <= 1'b0;
       imm_wb_bmask_q      <= {VELA_BR_MASK_W{1'b0}};
       imm_wb1_valid_q     <= 1'b0;
       imm_wb1_bmask_q     <= {VELA_BR_MASK_W{1'b0}};
+      std_done_valid_q    <= 1'b0;
+      std_done_rob_idx_q  <= {VELA_ROB_W{1'b0}};
+      std_done_bmask_q    <= {VELA_BR_MASK_W{1'b0}};
       mem_viol_valid_q    <= 1'b0;
       mem_viol_rob_idx_q  <= {VELA_ROB_W{1'b0}};
       cnt_mem_viol_q      <= 32'd0;
       cnt_stlf_fast_q     <= 32'd0;
       cnt_pref_issued_q   <= 32'd0;
+      berti_rr_q          <= 1'b0;
       vmem_wait_dc_q      <= 1'b0;
       vmem_off_q          <= 3'd0;
       vmem_we_q           <= 1'b0;
       vmem_va_q           <= 64'd0;
       vmem_fault_rsp_q    <= '0;
     end else begin
-      logic [VELA_SQ_W:0]   next_sq_head;
-      logic [VELA_SQ_W:0]   next_sq_tail;
-      logic [VELA_LQ_W-1:0] next_lq_head;
-      logic [VELA_LQ_W-1:0] next_lq_tail;
-      logic [VELA_LQ_W:0]   next_lq_cnt;
+      logic [VELA_SQ_W:0]         next_sq_head;
+      logic [VELA_SQ_W:0]         next_sq_drain;
+      logic [VELA_SQ_W:0]         next_sq_tail;
+      logic [VELA_LQ_W-1:0]       next_lq_head;
+      logic [VELA_LQ_W-1:0]       next_lq_tail;
+      logic [VELA_LQ_W:0]         next_lq_cnt;
       logic [VELA_SQ_ENTRIES-1:0] next_sq_valid;
       logic [VELA_SQ_ENTRIES-1:0] next_sq_addr_v;
       logic [VELA_SQ_ENTRIES-1:0] next_sq_data_v;
       logic [VELA_SQ_ENTRIES-1:0] next_sq_comm;
+      logic [VELA_SQ_ENTRIES-1:0] next_sq_done;
+      logic [ST_NB_SLOTS-1:0]   next_st_nb_busy;
       logic [VELA_LQ_ENTRIES-1:0] next_lq_valid;
       logic [VELA_LQ_ENTRIES-1:0] next_lq_issued;
       logic [VELA_LQ_ENTRIES-1:0] next_lq_inflight;
       logic [VELA_LQ_ENTRIES-1:0] next_lq_killed;
 
       next_sq_head     = sq_head_q;
+      next_sq_drain    = sq_drain_ptr_q;
       next_sq_tail     = sq_tail_q;
       next_lq_head     = lq_head_q;
       next_lq_tail     = lq_tail_q;
@@ -2051,12 +2441,15 @@ module vela_memblock #(
       next_sq_addr_v   = sq_addr_v_q;
       next_sq_data_v   = sq_data_v_q;
       next_sq_comm     = sq_comm_q;
+      next_sq_done     = sq_done_q;
+      next_st_nb_busy  = st_nb_busy_q;
       next_lq_valid    = lq_valid_q;
       next_lq_issued   = lq_issued_q;
       next_lq_inflight = lq_inflight_q;
       next_lq_killed   = lq_killed_q;
 
       mem_viol_valid_q <= 1'b0;
+      std_done_valid_q <= 1'b0;
       vmem_fault_rsp_q <= '0;
 
       // Clear imm_wb / imm_wb1 if emitted or squashed; clear resolved non-mispred branch bit before Step 6
@@ -2112,9 +2505,15 @@ module vela_memblock #(
       end
 
       /* verilator lint_off BLKSEQ */
-      // 1. Mark committed store from ROB head (always applies even on flush)
+      // 1. Mark committed stores from ROB head (up to VELA_COMMIT_W/cycle, always applies even on flush)
       if (commit_store_i) begin
-        next_sq_comm[commit_sq_idx_i] = 1'b1;
+        for (int k = 0; k < VELA_COMMIT_W; k++) begin
+          if (k[2:0] < commit_store_cnt_i) begin
+            logic [VELA_SQ_W-1:0] cs_idx;
+            cs_idx = commit_sq_idx_i + {{(VELA_SQ_W-3){1'b0}}, k[2:0]};
+            next_sq_comm[cs_idx] = 1'b1;
+          end
+        end
       end
 
       // 2. Retire committed loads from LQ head
@@ -2137,7 +2536,11 @@ module vela_memblock #(
 
       // 3. Process D$ response completions (Port 0 + Port 1 parallel hits)
       if (dc_rsp_valid) begin
-        if (dc_rsp_tag == TAG_ST_DRAIN) begin
+        if (CFG_NONBLOCK_ST_DRAIN && st_nb_rsp_hit_c) begin
+          next_st_nb_busy[st_nb_rsp_slot_c]          = 1'b0;
+          next_sq_done[st_nb_sq_idx_q[st_nb_rsp_slot_c]] = 1'b1;
+          st_nb_mmio_q <= 1'b0;
+        end else if (!CFG_NONBLOCK_ST_DRAIN && (dc_rsp_tag == TAG_ST_DRAIN)) begin
           st_drain_busy_q <= 1'b0;
           next_sq_valid[sq_head_q[VELA_SQ_W-1:0]] = 1'b0;
           next_sq_comm[sq_head_q[VELA_SQ_W-1:0]]  = 1'b0;
@@ -2251,6 +2654,7 @@ module vela_memblock #(
               next_sq_addr_v[si] = 1'b0;
               next_sq_data_v[si] = 1'b0;
               next_sq_comm[si]   = 1'b0;
+              next_sq_done[si]   = 1'b0;
               next_sq_tail       = next_sq_tail + {{VELA_SQ_W{1'b0}}, 1'b1};
             end
           end
@@ -2260,8 +2664,16 @@ module vela_memblock #(
         if (dc_send_amo_w_c) begin
           amo_st_q <= AMO_WAIT_W;
         end else if (dc_send_st_drain_c) begin
-          st_drain_busy_q <= 1'b1;
-          lr_valid_q      <= 1'b0;
+          if (CFG_NONBLOCK_ST_DRAIN) begin
+            next_st_nb_busy[st_nb_alloc_slot_c] = 1'b1;
+            next_sq_drain = next_sq_drain + {{VELA_SQ_W{1'b0}}, 1'b1};
+            if (st_nb_is_mmio_c) begin
+              st_nb_mmio_q <= 1'b1;
+            end
+          end else begin
+            st_drain_busy_q <= 1'b1;
+          end
+          lr_valid_q <= 1'b0;
         end else if (vmem_send_dc_c) begin
           vmem_wait_dc_q <= 1'b1;
           vmem_off_q     <= vmem_req_i.vaddr[2:0];
@@ -2280,6 +2692,10 @@ module vela_memblock #(
           cnt_pref_issued_q <= cnt_pref_issued_q + 32'd1;
         end
 
+        if (CFG_BERTI_V7 && berti_ld0_tr_c && berti_ld1_tr_c) begin
+          berti_rr_q <= ~berti_rr_q;
+        end
+
         // 5b. Vector LSU immediate translation fault response
         if (vmem_can_fire_c && trans_fault_c) begin
           vmem_fault_rsp_q.valid     <= 1'b1;
@@ -2291,14 +2707,17 @@ module vela_memblock #(
 
         // 6. Demand Issue Handling
         if (issue_can_fire_c) begin
-          if (issue_is_sta_only_c) begin
+          if (issue_is_sta_only_c && !trans_fault_c) begin
             next_sq_addr_v[issue_i.sq_idx] = 1'b1;
-            if (!trans_fault_c && st_viol_found_c) begin
+            if (st_viol_found_c) begin
               mem_viol_valid_q   <= 1'b1;
               mem_viol_rob_idx_q <= st_viol_rob_idx_c;
               cnt_mem_viol_q     <= cnt_mem_viol_q + 32'd1;
             end
           end else if (trans_fault_c) begin
+            if (issue_is_sta_only_c) begin
+              next_sq_addr_v[issue_i.sq_idx] = 1'b1;
+            end
             imm_wb_valid_q <= 1'b1;
             imm_wb_bmask_q <= br_redir_i.valid
                               ? (issue_i.br_dep_mask & ~br_redir_i.clear_mask)
@@ -2454,25 +2873,52 @@ module vela_memblock #(
             end
           end
         end
+        // 6c. Dedicated STD-only Channel (M17D1: zero AGU0/AGU1/CDB contention)
+        if (std_fire_c && !sq_pay_q[mem_std_i.sq_idx].fault) begin
+          next_sq_data_v[mem_std_i.sq_idx] = 1'b1;
+          std_done_valid_q                 <= 1'b1;
+          std_done_rob_idx_q               <= mem_std_i.rob_idx;
+          std_done_bmask_q                 <= br_redir_i.valid
+                                              ? (mem_std_i.br_dep_mask & ~br_redir_i.clear_mask)
+                                              : mem_std_i.br_dep_mask;
+        end
       end
 
       // (imm_wb_bmask_q resolved-branch clearing is performed above Step 6 so new issues always win)
 
-      // Advance sq_head past already-cleared SC/AMO slot on commit (guard sq_head_q != sq_tail_q!)
-      if (!st_drain_busy_q && (sq_head_q != sq_tail_q) &&
-          !next_sq_valid[sq_head_q[VELA_SQ_W-1:0]] &&
-          next_sq_comm[sq_head_q[VELA_SQ_W-1:0]]) begin
+      // Advance sq_drain past already-cleared SC/AMO slots & reclaim up to 4 completed entries from sq_head
+      if (CFG_NONBLOCK_ST_DRAIN) begin
+        if ((next_sq_drain != next_sq_tail) &&
+            !next_sq_valid[next_sq_drain[VELA_SQ_W-1:0]] &&
+            next_sq_comm[next_sq_drain[VELA_SQ_W-1:0]]) begin
+          next_sq_done[next_sq_drain[VELA_SQ_W-1:0]] = 1'b1;
+          next_sq_drain = next_sq_drain + {{VELA_SQ_W{1'b0}}, 1'b1};
+        end
+        for (int r = 0; r < 4; r++) begin
+          if ((next_sq_head != next_sq_drain) && next_sq_done[next_sq_head[VELA_SQ_W-1:0]]) begin
+            next_sq_valid[next_sq_head[VELA_SQ_W-1:0]] = 1'b0;
+            next_sq_comm[next_sq_head[VELA_SQ_W-1:0]]  = 1'b0;
+            next_sq_done[next_sq_head[VELA_SQ_W-1:0]]  = 1'b0;
+            next_sq_head = next_sq_head + {{VELA_SQ_W{1'b0}}, 1'b1};
+          end
+        end
+      end else if (!st_drain_busy_q && (sq_head_q != sq_tail_q) &&
+                   !next_sq_valid[sq_head_q[VELA_SQ_W-1:0]] &&
+                   next_sq_comm[sq_head_q[VELA_SQ_W-1:0]]) begin
         next_sq_comm[sq_head_q[VELA_SQ_W-1:0]] = 1'b0;
         next_sq_head = next_sq_head + {{VELA_SQ_W{1'b0}}, 1'b1};
       end
 
       /* verilator lint_on BLKSEQ */
-      sq_valid_q    <= next_sq_valid;
-      sq_addr_v_q   <= next_sq_addr_v;
-      sq_data_v_q   <= next_sq_data_v;
-      sq_comm_q     <= next_sq_comm;
-      sq_head_q     <= next_sq_head;
-      sq_tail_q     <= next_sq_tail;
+      sq_valid_q     <= next_sq_valid;
+      sq_addr_v_q    <= next_sq_addr_v;
+      sq_data_v_q    <= next_sq_data_v;
+      sq_comm_q      <= next_sq_comm;
+      sq_done_q      <= next_sq_done;
+      sq_head_q      <= next_sq_head;
+      sq_drain_ptr_q <= next_sq_drain;
+      sq_tail_q      <= next_sq_tail;
+      st_nb_busy_q   <= next_st_nb_busy;
       lq_valid_q    <= next_lq_valid;
       lq_issued_q   <= next_lq_issued;
       lq_inflight_q <= next_lq_inflight;
@@ -2484,7 +2930,7 @@ module vela_memblock #(
   end
 
   // --------------------------------------------------------------------------
-  // 9. Unreset Payload Arrays (Zero Async Reset Fanout)
+  // 9. Unreset Payload Arrays (Clean compact DFF Mapping, Zero tooling Async Warnings)
   // --------------------------------------------------------------------------
   always_ff @(posedge clk_i) begin
     // PTW metadata capture
@@ -2535,16 +2981,19 @@ module vela_memblock #(
 
     // Demand issue payload writes
     if (issue_can_fire_c) begin
-      if (issue_is_sta_only_c) begin
+      if (issue_is_sta_only_c && !trans_fault_c) begin
         sq_pay_q[issue_i.sq_idx].paddr     <= {trans_paddr_c[VELA_PADDR_W-1:3], 3'b000};
         sq_pay_q[issue_i.sq_idx].va_color  <= ea_c[12];
         sq_pay_q[issue_i.sq_idx].ea_off    <= ea_c[2:0];
         sq_pay_q[issue_i.sq_idx].wstrb     <= st_wstrb_c;
-        sq_pay_q[issue_i.sq_idx].fault     <= trans_fault_c;
-        sq_pay_q[issue_i.sq_idx].exc_code  <= trans_exc_code_c;
-        sq_pay_q[issue_i.sq_idx].exc_tval  <= ea_c;
-        sq_pay_q[issue_i.sq_idx].exc_tval2 <= trans_exc_tval2_c;
+        sq_pay_q[issue_i.sq_idx].fault     <= 1'b0;
+        sq_pay_q[issue_i.sq_idx].exc_code  <= EXC_NONE;
+        sq_pay_q[issue_i.sq_idx].exc_tval  <= {VELA_XLEN{1'b0}};
+        sq_pay_q[issue_i.sq_idx].exc_tval2 <= {(VELA_GPA_W-2){1'b0}};
       end else if (trans_fault_c) begin
+        if (issue_is_sta_only_c) begin
+          sq_pay_q[issue_i.sq_idx].fault   <= 1'b1;
+        end
         imm_wb_q           <= '0;
         imm_wb_q.valid     <= 1'b1;
         imm_wb_q.rob_idx   <= issue_i.rob_idx;
@@ -2704,6 +3153,17 @@ module vela_memblock #(
       end
     end
 
+    // Dedicated STD-only payload write (disjoint sq_idx from AGU0 STA-only by construction)
+    if (std_fire_c && !sq_pay_q[mem_std_i.sq_idx].fault) begin
+      sq_pay_q[mem_std_i.sq_idx].wdata <= std_wdata_c;
+    end
+
+    // Capture Non-Blocking Store Drain scoreboard metadata on launch
+    if (CFG_NONBLOCK_ST_DRAIN && dc_send_st_drain_c) begin
+      st_nb_sq_idx_q[st_nb_alloc_slot_c] <= sq_drain_ptr_q[VELA_SQ_W-1:0];
+      st_nb_line_q[st_nb_alloc_slot_c]   <= sq_pay_q[sq_drain_ptr_q[VELA_SQ_W-1:0]].paddr[VELA_PADDR_W-1:VELA_LINE_OFF_W];
+    end
+
     // Capture AMO read result & compute writeback dword
     if (dc_rsp_valid && (dc_rsp_tag == TAG_AMO_RD) && (amo_st_q == AMO_WAIT_R) && !dc_rsp_err) begin
       logic [63:0] old_v, new_v;
@@ -2719,5 +3179,5 @@ module vela_memblock #(
                        (^issue_pc_i) ^ (^issue1_pc_i) ^ (^issue1_i) ^ (^mem_replay_pc_i) ^ (^itlb_miss_vaddr_i) ^
                        amo_is_lr_q ^ (^amo_op_q) ^ (^pref_pend_pa_q[2:0]) ^ (^dtlb_flags) ^ (^dtlb1_flags) ^
                        (^dtlb_g_flags) ^ (^dtlb1_g_flags) ^ (^ptw_dfault_gpa_q[1:0]) ^
-                       (^ptw_rsp) ^ (^amo_pa_q[2:0]);
+                       (^ptw_rsp) ^ (^amo_pa_q[2:0]) ^ (^st_nb_rsp_diff_c) ^ (^st_nb_busy_cnt_c);
 endmodule

@@ -29,6 +29,7 @@ module vela_memblock_m1 (
 
   // ROB Commit / Barrier Handshake
   input  logic                                commit_store_i,
+  input  logic [2:0]                          commit_store_cnt_i,
   input  logic [VELA_SQ_W-1:0]                  commit_sq_idx_i,
   input  logic                                commit_load_i,
   input  logic [2:0]                          commit_load_cnt_i,
@@ -435,7 +436,7 @@ module vela_memblock_m1 (
     else                               lq_add = s[VELA_LQ_W-1:0];
   endfunction
 
-  // Sequential SQ / LQ / FSM Control Updates (flat bit-vectors)
+  // Sequential SQ / LQ / FSM Control Updates (flat bit-vectors -> clean tooling RTL coding)
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       sq_valid_q      <= {VELA_SQ_ENTRIES{1'b0}};
@@ -477,9 +478,15 @@ module vela_memblock_m1 (
       next_sq_tail    = sq_tail_q;
       imm_wb_valid_q <= 1'b0;
 
-      // 1. Mark committed store from ROB head (always applies even on flush)
+      // 1. Mark committed stores from ROB head (up to VELA_COMMIT_W/cycle, always applies even on flush)
       if (commit_store_i) begin
-        next_sq_comm[commit_sq_idx_i] = 1'b1;
+        for (int k = 0; k < VELA_COMMIT_W; k++) begin
+          if (k[2:0] < commit_store_cnt_i) begin
+            logic [VELA_SQ_W-1:0] cs_idx;
+            cs_idx = commit_sq_idx_i + {{(VELA_SQ_W-3){1'b0}}, k[2:0]};
+            next_sq_comm[cs_idx] = 1'b1;
+          end
+        end
       end
 
       // 2. SQ/LQ flush & branch squash (wrap-safe modular distance)
@@ -693,7 +700,7 @@ module vela_memblock_m1 (
     end
   end
 
-  // Unreset SQ Payload Array (zero async reset fanout)
+  // Unreset SQ Payload Array (zero async reset fanout, fast tooling RTL coding)
   always_ff @(posedge clk_i) begin
     if (!flush_i && br_redir_i.valid && !br_redir_i.mispred) begin
       for (int i = 0; i < VELA_SQ_ENTRIES; i++) begin
@@ -720,5 +727,5 @@ module vela_memblock_m1 (
     end
   end
 
-  wire unused_mb_ok = unused_ea_cout ^ (^br_redir_i) ^ (^amo_new_wdata_q) ^ (^amo_wstrb_q) ^ (^act_op_q);
+  wire unused_mb_ok = unused_ea_cout ^ (^br_redir_i) ^ (^amo_new_wdata_q) ^ (^amo_wstrb_q) ^ (^act_op_q) ^ (^alloc_i);
 endmodule

@@ -6,18 +6,19 @@
 //   - O(1)-depth 3-stage 4-element parallel sorting network (5 comparator-swaps)
 //     followed by zero-subtractor bit-threshold tiering (>=8 / >=4 / >=1 free slots;
 //     proven 0/4,845 over-allocations): keeps ALUs completely off choked BKU/MDU/BRU
-//     queues with zero serial rem_free subtractors!
+//     queues while single-cycle timing with 0 serial rem_free subtractors!
 //   - Gates ONLY r.valid with can_dp (fanout=4 instead of 1,280!)
 //   - Looks up live PRF readiness (prf_rdy_live / fp_prf_rdy_live) & stamps ROB/LQ/SQ indices
-//   - Clean Verilator-verified SystemVerilog RTL.
+//   - clean Clean (Verilator 4.028 -Wall, Verilator -> Verilator, simulation)
 
 `timescale 1ns/1ps
 `include "vela_defs.svh"
 
 module vela_dispatch_dp #(
-  parameter bit CFG_RN_LEAST_OCC = 1'b1,
-  parameter bit CFG_DUAL_BRU     = 1'b0,
-  parameter bit CFG_DUAL_LSU     = 1'b1
+  parameter bit CFG_RN_LEAST_OCC   = 1'b1,
+  parameter bit CFG_DUAL_BRU       = 1'b0,
+  parameter bit CFG_DUAL_LSU       = 1'b1,
+  parameter bit CFG_UNIFIED_MEM_IQ = 1'b0
 ) (
   input  logic                                clk_i,
   input  logic                                rst_ni,
@@ -88,7 +89,7 @@ module vela_dispatch_dp #(
 
   // --------------------------------------------------------------------------
   // 1. O(1)-Depth 3-Stage 4-Element Sorting Network + Zero-Subtractor
-  //    Bit-Threshold Tiering (proven 0/4,845 over-allocations)
+  //    Bit-Threshold Tiering (proven 0/4,845 over-allocations, ~1.0 freq TT)
   //    Keeps dynamic ALUs completely off choked IQ_INT1 (BKU/MDU) & IQ_INT0 (BRU)
   //    using pure bit-OR threshold checks (free >= 8 / >= 4 / >= 2 / >= 1).
   // --------------------------------------------------------------------------
@@ -216,7 +217,8 @@ module vela_dispatch_dp #(
         if (dq_uop_i[i].is_store) st_cnt = st_cnt + 3'd1;
 
         is_active  = !dq_uop_i[i].exc_valid && !dq_uop_i[i].is_zero_idiom && !dq_uop_i[i].is_move_elim;
-        is_dyn_ld  = CFG_DUAL_LSU && is_active && (dq_uop_i[i].iq_sel == IQ_SEL_MEM) &&
+        is_dyn_ld  = CFG_DUAL_LSU && !CFG_UNIFIED_MEM_IQ && is_active &&
+                     (dq_uop_i[i].iq_sel == IQ_SEL_MEM) &&
                      dq_uop_i[i].is_load && !dq_uop_i[i].is_serial;
         is_dyn_br  = CFG_DUAL_BRU && is_active && (dq_uop_i[i].fu_cat == FU_BRU) &&
                      (dq_uop_i[i].fused_type != FUSE_ADDI_BR) && !dq_uop_i[i].aff_br_en &&
@@ -280,7 +282,7 @@ module vela_dispatch_dp #(
              (iq_int2_free_i >= {{(VELA_IQ_W-2){1'b0}},  int2_cnt}) &&
              (iq_int3_free_i >= {{(VELA_IQ_W-2){1'b0}},  int3_cnt}) &&
              (iq_mem_free_i  >= {{(VELA_IQ_W-2){1'b0}},  mem_cnt}) &&
-             (!CFG_DUAL_LSU  || (iq_mem1_free_i >= {{(VELA_IQ_W-2){1'b0}}, mem1_cnt})) &&
+             (!(CFG_DUAL_LSU && !CFG_UNIFIED_MEM_IQ) || (iq_mem1_free_i >= {{(VELA_IQ_W-2){1'b0}}, mem1_cnt})) &&
              (!VELA_ENABLE_FPU || (iq_fp_free_i   >= {{(VELA_IQ_W-2){1'b0}}, fp_cnt})) &&
              (!VELA_ENABLE_RVV || (iq_vec_free_i  >= {{(VELA_IQ_W-2){1'b0}}, vec_cnt}));
 
@@ -297,7 +299,7 @@ module vela_dispatch_dp #(
                           (VELA_ENABLE_FPU && (iq_fp_free_i < {{(VELA_IQ_W-2){1'b0}}, fp_cnt})) ||
                           (VELA_ENABLE_RVV && (iq_vec_free_i < {{(VELA_IQ_W-2){1'b0}}, vec_cnt}));
     dp_stall_cause_o[3] = (iq_mem_free_i  < {{(VELA_IQ_W-2){1'b0}},  mem_cnt}) ||
-                          (CFG_DUAL_LSU && (iq_mem1_free_i < {{(VELA_IQ_W-2){1'b0}}, mem1_cnt}));
+                          (CFG_DUAL_LSU && !CFG_UNIFIED_MEM_IQ && (iq_mem1_free_i < {{(VELA_IQ_W-2){1'b0}}, mem1_cnt}));
     dp_stall_cause_o[4] = (lq_free_i      < {{(VELA_LQ_W-2){1'b0}},  ld_cnt}) ||
                           (sq_free_i      < {{(VELA_SQ_W-2){1'b0}},  st_cnt});
 

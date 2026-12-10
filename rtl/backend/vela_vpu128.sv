@@ -4,12 +4,12 @@
 //   - VLEN = 128, ELEN = 64, Architectural VRF = 32 x 128-bit (unreset payload, clean 3R+v0 / 1W!)
 //   - 1-cycle fast path for vsetvl*, LMUL=1 Int ALU/Mask/16x16 byte vrgather (PSHUFB)/vdot4/vfirst/vcpop
 //   - Commercial 4xFP32 parallel vector FP engine (vela_vpu_fp128); SEW=64 FP64 & vfdiv/vfsqrt
-//     reuse existing scalar vela_fpu64 (no duplicate DP FMA / SRT4 hardware!)
+//     reuse existing scalar vela_fpu64 (zero duplicate DP FMA / SRT4 silicon!)
 //   - Coherent Vector LSU sharing MemBlock's D-TLB/STLB/Sv39x4 PTW + 64KB 8-Bank True VIPT L1D + 512KB L2:
 //       * Unit-Stride 8-byte fast beats (2 beats = 128b)
 //       * Full Unaligned, Masked, Whole-Reg, Mask-LD/ST, Strided, Indexed Gather/Scatter,
 //         Segment (nf=1..7), Fault-Only-First (vle*ff), and exact vstart trap precision!
-// - Clean Verilator-verified SystemVerilog RTL.
+// - clean Clean (Verilator 4.028 -Wall, Verilator -> Verilator, simulation 2018.09)
 
 `timescale 1ns/1ps
 `include "vela_defs.svh"

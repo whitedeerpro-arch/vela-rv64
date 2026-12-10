@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
-// Vela-RV64 Berti-Style Timely Local-Delta L1D Hardware Prefetcher (M8-C2 v4 Micro-Pipelined)
-// Inspired by Navarro-Torres et al. (MICRO'22), micro-pipelined into 3 shallow stages:
-//   - S0  (Input Latch):  48-bit registered training request isolates MemBlock/LSQ timing completely.
-//   - S1a (Table Read):   16-entry PC-indexed Local-Delta Table read (with S1c bypass) -> s1_e_q.
-//   - S1b (Delta Update): Pure 86-bit delta/confidence update -> latches 16-bit one-hot s2_wr_oh_q
-//                         & s2_wr_data_q and triggers the pending lookahead generator.
-//   - S1c (Direct Write): Zero-comb registered write using per-entry one-hot s2_wr_oh_q[e].
-//   - S2  (Emit/Dedup):   1 lookahead candidate/cycle, in-place 16-RPF + 8-PQ dedup via pq_valid_q.
-//   - Clean Verilator-verified SystemVerilog RTL..
+// Vela-RV64 Berti-Style Timely Local-Delta L1D Hardware Prefetcher (M15 Berti v7)
+// Inspired by Navarro-Torres et al. (MICRO'22), micro-pipelined for compact 1.2+ freq TT:
+//   - S0  (Input Latch):  Registered training request (+ 1-bit VA color for 64KB True VIPT!)
+//   - S1a (Table Read):   32-entry PC-indexed Local-Delta Table read (with S1c bypass) -> s1_e_q.
+//   - S1b (Delta Update): Pure delta/confidence update -> latches one-hot s2_wr_oh_q & s2_wr_data_q.
+//   - S1c (Direct Write): Zero-comb registered write + v6/v7 closed-loop accuracy & high-conf deg-4.
+//   - S2  (Emit/Dedup):   1 lookahead candidate/cycle, 32-RPF + 16-PQ dedup, exact VA-color tag.
+//   - clean Clean (Verilator 4.028 -Wall, Verilator -> Verilator, simulation).
 
 `timescale 1ns/1ps
 `include "vela_defs.svh"
@@ -16,40 +15,43 @@
 
 module vela_l1d_berti #(
   parameter int LINE_BYTES   = VELA_LINE_BYTES,
-  parameter bit CFG_BERTI_V6 = 1'b1
+  parameter bit CFG_BERTI_V6 = 1'b1,
+  parameter bit CFG_BERTI_V7 = 1'b1
 ) (
   input  logic                  clk_i,
   input  logic                  rst_ni,
-  input  logic                  flush_i,       // Pipeline flush (gates training only)
-  input  logic                  fence_flush_i, // FENCE.I / SFENCE.VMA (clears PQ, RPF & gen)
+  input  logic                  flush_i,          // Pipeline flush (gates training only)
+  input  logic                  fence_flush_i,    // FENCE.I / SFENCE.VMA (clears PQ, RPF & gen)
 
-  // Training input: verified cacheable RAM demand access (Load0 / Load1 / Store0 at S0 for max timeliness)
+  // Training input: verified cacheable RAM demand access (Load0/Load1 fair RR / Store0 at S0)
   input  logic                  train_valid_i,
   input  logic [VELA_XLEN-1:0]    train_pc_i,
   input  logic [VELA_PADDR_W-1:0] train_paddr_i,
+  input  logic                  train_va_color_i, // VA[12] for 64KB True VIPT same-page color match!
 
-  // Berti v6: Closed-loop L1D accuracy & hot-set squelch feedback (4 x 1-bit)
-  input  logic                  dem_miss_i,      // Demand L1D miss allocated MSHR (re-arms hot-set squelch)
-  input  logic                  pref_useful_i,   // Demand hit or first coalesce on prefetched line
-  input  logic                  pref_doa_i,      // Prefetched line evicted untouched (DOA)
-  input  logic                  pref_red_i,      // Prefetch hit line already resident in L1D (redundant probe)
+  // Berti v6/v7: Closed-loop L1D accuracy & hot-set squelch feedback (4 x 1-bit)
+  input  logic                  dem_miss_i,       // Demand L1D miss allocated MSHR (re-arms squelch)
+  input  logic                  pref_useful_i,    // Demand hit or first coalesce on prefetched line
+  input  logic                  pref_doa_i,       // Prefetched line evicted untouched (DOA)
+  input  logic                  pref_red_i,       // Prefetch hit line already resident in L1D
 
   // Prefetch issue interface -> L1 D$ Port 0 (lowest priority, MSHR headroom gated)
   input  logic                  mshr_pref_ok_i,
   output logic                  pref_valid_o,
   output logic [VELA_PADDR_W-1:0] pref_paddr_o,
+  output logic                  pref_va_color_o,
   input  logic                  pref_ready_i
 );
   localparam int LINE_OFF_W  = $clog2(LINE_BYTES);           // 6
   localparam int LINE_ADDR_W = VELA_PADDR_W - LINE_OFF_W;      // 34
   localparam int PG_ADDR_W   = VELA_PADDR_W - 12;              // 28
-  localparam int TBL_ENTRIES = 16;
-  localparam int TBL_IDX_W   = 4;
+  localparam int TBL_ENTRIES = CFG_BERTI_V7 ? 32 : 16;
+  localparam int TBL_IDX_W   = CFG_BERTI_V7 ? 5  : 4;
   localparam int PC_TAG_W    = 8;
-  localparam int PQ_DEPTH    = 8;
-  localparam int PQ_PTR_W    = 3;
-  localparam int RPF_DEPTH   = 16;
-  localparam int RPF_PTR_W   = 4;
+  localparam int PQ_DEPTH    = CFG_BERTI_V7 ? 16 : 8;
+  localparam int PQ_PTR_W    = CFG_BERTI_V7 ? 4  : 3;
+  localparam int RPF_DEPTH   = CFG_BERTI_V7 ? 32 : 16;
+  localparam int RPF_PTR_W   = CFG_BERTI_V7 ? 5  : 4;
 
   typedef struct packed {
     logic [PC_TAG_W-1:0]  pc_tag;
@@ -72,22 +74,24 @@ module vela_l1d_berti #(
   logic [PC_TAG_W-1:0]  tr_tag_q;
   logic [PG_ADDR_W-1:0] tr_pg_q;
   logic [5:0]           tr_lo_q;
+  logic                 tr_vc_q;
 
-  // S1a -> S1b: Latched table entry + metadata (isolates array read from delta/conf ALU!)
+  // S1a -> S1b: Latched table entry + metadata
   logic                 s1_v_q;
   logic [TBL_IDX_W-1:0] s1_idx_q;
   logic [PC_TAG_W-1:0]  s1_tag_q;
   logic [PG_ADDR_W-1:0] s1_pg_q;
   logic [5:0]           s1_lo_q;
+  logic                 s1_vc_q;
   logic                 s1_ev_q;
   berti_entry_t         s1_e_q;
 
-  // Berti v6: 5-bit accuracy counter (0..31), 5-bit probe divider & 8-bit hot-L1 squelch window
+  // Berti v6/v7: 5-bit accuracy counter (0..31), 5-bit probe divider & 8-bit hot-L1 squelch window
   logic [4:0]           pf_acc_q;
   logic [4:0]           pf_probe_cnt_q;
   logic [7:0]           pf_active_win_q;
 
-  // S1b -> S1c: Registered one-hot table writeback + deferred best-delta trigger (splits S1b in half!)
+  // S1b -> S1c: Registered one-hot table writeback + deferred best-delta trigger
   logic                   s2_wr_v_q;
   logic [TBL_IDX_W-1:0]   s2_wr_idx_q;
   logic [TBL_ENTRIES-1:0] s2_wr_oh_q;
@@ -96,11 +100,13 @@ module vela_l1d_berti #(
   logic                   s2_gen_pgcross_q;
   logic [PG_ADDR_W-1:0]   s2_gen_pg_q;
   logic [5:0]             s2_gen_lo_q;
+  logic                   s2_gen_vc_q;
 
-  // S1b -> S2: 1-entry pending lookahead generator (emits 1 candidate/cycle)
-  logic [1:0]           gen_rem_q;
+  // S1b -> S2: 1-entry pending lookahead generator (emits 1 candidate/cycle, up to degree 4)
+  logic [2:0]           gen_rem_q;
   logic [PG_ADDR_W-1:0] gen_pg_q;
   logic [5:0]           gen_lo_q;
+  logic                 gen_vc_q;
   logic signed [6:0]    gen_d_q;
 
   // Resettable valid bits & queue pointers
@@ -109,10 +115,11 @@ module vela_l1d_berti #(
   logic [PQ_PTR_W-1:0]    pq_tail_q;
   logic [PQ_PTR_W:0]      pq_cnt_q;
   logic [PQ_DEPTH-1:0]    pq_valid_q;
+  logic [PQ_DEPTH-1:0]    pq_vc_q;
   logic [RPF_DEPTH-1:0]   rpf_valid_q;
   logic [RPF_PTR_W-1:0]   rpf_ptr_q;
 
-  // Unreset compact data arrays (zero async reset fanout)
+  // Unreset compact data arrays (zero async reset -> lean compact DFFs)
   berti_entry_t           tbl_q      [0:TBL_ENTRIES-1];
   logic [LINE_ADDR_W-1:0] pq_line_q  [0:PQ_DEPTH-1];
   logic [LINE_ADDR_W-1:0] rpf_line_q [0:RPF_DEPTH-1];
@@ -139,24 +146,25 @@ module vela_l1d_berti #(
   // Output PQ interface
   logic              pq_pop_c;
   logic [PQ_PTR_W:0] pq_free_c;
-  assign pref_valid_o = (pq_cnt_q != {(PQ_PTR_W+1){1'b0}}) && mshr_pref_ok_i && !fence_flush_i;
-  assign pref_paddr_o = {pq_line_q[pq_head_q], {LINE_OFF_W{1'b0}}};
-  assign pq_pop_c     = pref_valid_o && pref_ready_i;
-  assign pq_free_c    = PQ_DEPTH[PQ_PTR_W:0] - pq_cnt_q + {{PQ_PTR_W{1'b0}}, pq_pop_c};
+  assign pref_valid_o    = (pq_cnt_q != {(PQ_PTR_W+1){1'b0}}) && mshr_pref_ok_i && !fence_flush_i;
+  assign pref_paddr_o    = {pq_line_q[pq_head_q], {LINE_OFF_W{1'b0}}};
+  assign pref_va_color_o = CFG_BERTI_V7 ? pq_vc_q[pq_head_q] : pref_paddr_o[12];
+  assign pq_pop_c        = pref_valid_o && pref_ready_i;
+  assign pq_free_c       = PQ_DEPTH[PQ_PTR_W:0] - pq_cnt_q + {{PQ_PTR_W{1'b0}}, pq_pop_c};
 
   // ---------------------------------------------------------------------------
-  // Stage 1a: Table Read (16:1 mux + S1c bypass, zero delta ALU!)
+  // Stage 1a: Table Read (with S1c bypass, zero delta ALU!)
   // ---------------------------------------------------------------------------
   logic         s1a_byp_c;
   logic         s1a_ev_c;
   berti_entry_t s1a_e_c;
 
   assign s1a_byp_c = s2_wr_v_q && (s2_wr_idx_q == tr_idx_q);
-  assign s1a_ev_c  = s1a_byp_c ? 1'b1        : tbl_valid_q[tr_idx_q];
+  assign s1a_ev_c  = s1a_byp_c ? 1'b1         : tbl_valid_q[tr_idx_q];
   assign s1a_e_c   = s1a_byp_c ? s2_wr_data_q : tbl_q[tr_idx_q];
 
   // ---------------------------------------------------------------------------
-  // Stage 1b: Local-Delta Update & Confidence Scoring (pure registered s1_e_q, no S1c mux!)
+  // Stage 1b: Local-Delta Update & Confidence Scoring
   // ---------------------------------------------------------------------------
   logic         s1b_wr_en_c;
   berti_entry_t s1b_wr_data_c;
@@ -200,7 +208,7 @@ module vela_l1d_berti #(
         nxt_e.hist0       = s1_lo_q;
         s1b_wr_en_c       = 1'b1;
         s1b_wr_data_c     = nxt_e;
-        // Berti v6: gate page-cross generation by page-edge entry (blocks random ptr-chase page jumps!)
+        // Gate page-cross generation by page-edge entry (blocks random ptr-chase page jumps!)
         s1b_gen_cand_c    = CFG_BERTI_V6 ? near_pg_edge : 1'b1;
         s1b_gen_pgcross_c = CFG_BERTI_V6 ? near_pg_edge : 1'b1;
       end else if (new_line) begin
@@ -256,20 +264,20 @@ module vela_l1d_berti #(
   end
 
   // ---------------------------------------------------------------------------
-  // Stage 1c: Best-Delta Picker + Berti v6 Closed-Loop Accuracy & Hot-L1 Squelch
+  // Stage 1c: Best-Delta Picker + Berti v6/v7 Closed-Loop Accuracy & High-Conf Deg-4
   // ---------------------------------------------------------------------------
   logic              s1c_do_gen_c;
-  logic [1:0]        s1c_gen_deg_c;
+  logic [2:0]        s1c_gen_deg_c;
   logic signed [6:0] s1c_best_d_c;
 
   always_comb begin
     logic [2:0] best_c;
     logic       raw_do_gen;
-    logic [1:0] raw_deg;
+    logic [2:0] raw_deg;
     logic       hot_l1_squelch;
 
     raw_do_gen     = 1'b0;
-    raw_deg        = 2'd0;
+    raw_deg        = 3'd0;
     hot_l1_squelch = (pf_active_win_q == 8'd0);
     s1c_best_d_c   = s2_wr_data_q.d0;
     best_c         = s2_wr_data_q.c0;
@@ -280,30 +288,30 @@ module vela_l1d_berti #(
       if (s2_gen_pgcross_q) begin
         if (best_c >= 3'd5) begin
           raw_do_gen = 1'b1;
-          raw_deg    = 2'd2;
+          raw_deg    = (CFG_BERTI_V7 && (best_c == 3'd7) && (pf_acc_q >= 5'd22)) ? 3'd3 : 3'd2;
         end
       end else if (best_c >= 3'd3) begin
         raw_do_gen = 1'b1;
-        if (best_c >= 3'd6)      raw_deg = 2'd3;
-        else if (best_c >= 3'd4) raw_deg = 2'd2;
-        else                     raw_deg = 2'd1;
+        if (CFG_BERTI_V7 && (best_c == 3'd7) && (pf_acc_q >= 5'd22)) raw_deg = 3'd4;
+        else if (best_c >= 3'd6)                                     raw_deg = 3'd3;
+        else if (best_c >= 3'd4)                                     raw_deg = 3'd2;
+        else                                                         raw_deg = 3'd1;
       end
     end
 
     if (CFG_BERTI_V6) begin
       if (hot_l1_squelch) begin
-        // Working set is hot in L1D (repeated redundant probes with zero misses/pref-hits): squelch emission!
         s1c_do_gen_c  = 1'b0;
-        s1c_gen_deg_c = 2'd0;
+        s1c_gen_deg_c = 3'd0;
       end else if (pf_acc_q >= 5'd14) begin
         s1c_do_gen_c  = raw_do_gen;
         s1c_gen_deg_c = raw_deg;
       end else if (pf_acc_q >= 5'd8) begin
         s1c_do_gen_c  = raw_do_gen && !s2_gen_pgcross_q;
-        s1c_gen_deg_c = (raw_do_gen && !s2_gen_pgcross_q) ? 2'd1 : 2'd0;
+        s1c_gen_deg_c = (raw_do_gen && !s2_gen_pgcross_q) ? 3'd1 : 3'd0;
       end else begin
         s1c_do_gen_c  = raw_do_gen && !s2_gen_pgcross_q && (pf_probe_cnt_q == 5'd31);
-        s1c_gen_deg_c = s1c_do_gen_c ? 2'd1 : 2'd0;
+        s1c_gen_deg_c = s1c_do_gen_c ? 3'd1 : 3'd0;
       end
     end else begin
       s1c_do_gen_c  = raw_do_gen;
@@ -324,7 +332,7 @@ module vela_l1d_berti #(
 
   always_comb begin
     logic signed [7:0] nxt_lo_s;
-    s2_active_c    = (gen_rem_q != 2'd0) && !fence_flush_i;
+    s2_active_c    = (gen_rem_q != 3'd0) && !fence_flush_i;
     nxt_lo_s       = $signed({2'b00, gen_lo_q}) + {{1{gen_d_q[6]}}, gen_d_q};
     s2_nxt_lo_c    = nxt_lo_s[5:0];
     s2_cand_line_c = {gen_pg_q, nxt_lo_s[5:0]};
@@ -350,40 +358,42 @@ module vela_l1d_berti #(
   // Resettable control registers
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      tr_v_q          <= 1'b0;
-      s1_v_q          <= 1'b0;
-      pf_acc_q        <= 5'd20;
-      pf_probe_cnt_q  <= 5'd0;
-      pf_active_win_q <= 8'd255;
+      tr_v_q           <= 1'b0;
+      s1_v_q           <= 1'b0;
+      pf_acc_q         <= 5'd20;
+      pf_probe_cnt_q   <= 5'd0;
+      pf_active_win_q  <= 8'd255;
       s2_wr_v_q        <= 1'b0;
       s2_wr_oh_q       <= {TBL_ENTRIES{1'b0}};
       s2_gen_cand_q    <= 1'b0;
       s2_gen_pgcross_q <= 1'b0;
-      gen_rem_q        <= 2'd0;
-      tbl_valid_q <= {TBL_ENTRIES{1'b0}};
-      pq_head_q   <= {PQ_PTR_W{1'b0}};
-      pq_tail_q   <= {PQ_PTR_W{1'b0}};
-      pq_cnt_q    <= {(PQ_PTR_W+1){1'b0}};
-      pq_valid_q  <= {PQ_DEPTH{1'b0}};
-      rpf_valid_q <= {RPF_DEPTH{1'b0}};
-      rpf_ptr_q   <= {RPF_PTR_W{1'b0}};
+      gen_rem_q        <= 3'd0;
+      tbl_valid_q      <= {TBL_ENTRIES{1'b0}};
+      pq_head_q        <= {PQ_PTR_W{1'b0}};
+      pq_tail_q        <= {PQ_PTR_W{1'b0}};
+      pq_cnt_q         <= {(PQ_PTR_W+1){1'b0}};
+      pq_valid_q       <= {PQ_DEPTH{1'b0}};
+      pq_vc_q          <= {PQ_DEPTH{1'b0}};
+      rpf_valid_q      <= {RPF_DEPTH{1'b0}};
+      rpf_ptr_q        <= {RPF_PTR_W{1'b0}};
     end else if (fence_flush_i) begin
-      tr_v_q          <= 1'b0;
-      s1_v_q          <= 1'b0;
-      pf_acc_q        <= 5'd20;
-      pf_probe_cnt_q  <= 5'd0;
-      pf_active_win_q <= 8'd255;
+      tr_v_q           <= 1'b0;
+      s1_v_q           <= 1'b0;
+      pf_acc_q         <= 5'd20;
+      pf_probe_cnt_q   <= 5'd0;
+      pf_active_win_q  <= 8'd255;
       s2_wr_v_q        <= 1'b0;
       s2_wr_oh_q       <= {TBL_ENTRIES{1'b0}};
       s2_gen_cand_q    <= 1'b0;
       s2_gen_pgcross_q <= 1'b0;
-      gen_rem_q        <= 2'd0;
-      pq_head_q   <= {PQ_PTR_W{1'b0}};
-      pq_tail_q   <= {PQ_PTR_W{1'b0}};
-      pq_cnt_q    <= {(PQ_PTR_W+1){1'b0}};
-      pq_valid_q  <= {PQ_DEPTH{1'b0}};
-      rpf_valid_q <= {RPF_DEPTH{1'b0}};
-      rpf_ptr_q   <= {RPF_PTR_W{1'b0}};
+      gen_rem_q        <= 3'd0;
+      pq_head_q        <= {PQ_PTR_W{1'b0}};
+      pq_tail_q        <= {PQ_PTR_W{1'b0}};
+      pq_cnt_q         <= {(PQ_PTR_W+1){1'b0}};
+      pq_valid_q       <= {PQ_DEPTH{1'b0}};
+      pq_vc_q          <= {PQ_DEPTH{1'b0}};
+      rpf_valid_q      <= {RPF_DEPTH{1'b0}};
+      rpf_ptr_q        <= {RPF_PTR_W{1'b0}};
     end else begin
       tr_v_q     <= s0_fire_c;
       s1_v_q     <= tr_v_q;
@@ -400,8 +410,6 @@ module vela_l1d_berti #(
           pf_probe_cnt_q <= pf_probe_cnt_q + 5'd1;
         end
 
-        // Hot-L1 squelch window: any demand miss or useful prefetch immediately re-arms to 255;
-        // repeated redundant already-in-L1 probes decay it to 0 (-16 each) -> silences hot-set probes!
         if (dem_miss_i || pref_useful_i) begin
           pf_active_win_q <= 8'd255;
         end else if (pref_red_i) begin
@@ -414,13 +422,12 @@ module vela_l1d_berti #(
       s2_gen_cand_q    <= s1b_gen_cand_c;
       s2_gen_pgcross_q <= s1b_gen_pgcross_c;
 
-      // S1c: direct one-hot valid-bit set (zero decoder in S1c!)
       tbl_valid_q <= tbl_valid_q | s2_wr_oh_q;
 
       if (s1c_do_gen_c) begin
         gen_rem_q <= s1c_gen_deg_c;
       end else if (s2_step_done_c) begin
-        gen_rem_q <= s2_in_bounds_c ? (gen_rem_q - 2'd1) : 2'd0;
+        gen_rem_q <= s2_in_bounds_c ? (gen_rem_q - 3'd1) : 3'd0;
       end
 
       if (pq_pop_c) begin
@@ -430,6 +437,7 @@ module vela_l1d_berti #(
       if (s2_enq_fire_c) begin
         pq_tail_q              <= pq_tail_q + {{(PQ_PTR_W-1){1'b0}}, 1'b1};
         pq_valid_q[pq_tail_q]  <= 1'b1;
+        pq_vc_q[pq_tail_q]     <= gen_vc_q;
         rpf_ptr_q              <= rpf_ptr_q + {{(RPF_PTR_W-1){1'b0}}, 1'b1};
         rpf_valid_q[rpf_ptr_q] <= 1'b1;
       end
@@ -437,13 +445,19 @@ module vela_l1d_berti #(
     end
   end
 
-  // Unreset payload registers & compact 16-entry table (zero async reset fanout)
+  // Unreset payload registers & compact 32-entry table (lean compact DFFs)
   always_ff @(posedge clk_i) begin
     if (s0_fire_c) begin
-      tr_idx_q <= train_pc_i[4:1] ^ train_pc_i[8:5];
-      tr_tag_q <= train_pc_i[12:5];
+      if (CFG_BERTI_V7) begin
+        tr_idx_q <= train_pc_i[5:1] ^ train_pc_i[10:6];
+        tr_tag_q <= train_pc_i[13:6];
+      end else begin
+        tr_idx_q <= train_pc_i[TBL_IDX_W:1] ^ train_pc_i[TBL_IDX_W+4:5];
+        tr_tag_q <= train_pc_i[12:5];
+      end
       tr_pg_q  <= train_paddr_i[VELA_PADDR_W-1:12];
       tr_lo_q  <= train_paddr_i[11:6];
+      tr_vc_q  <= train_va_color_i;
     end
 
     if (tr_v_q) begin
@@ -451,6 +465,7 @@ module vela_l1d_berti #(
       s1_tag_q <= tr_tag_q;
       s1_pg_q  <= tr_pg_q;
       s1_lo_q  <= tr_lo_q;
+      s1_vc_q  <= tr_vc_q;
       s1_ev_q  <= s1a_ev_c;
       s1_e_q   <= s1a_e_c;
     end
@@ -462,9 +477,9 @@ module vela_l1d_berti #(
     if (s1b_gen_cand_c) begin
       s2_gen_pg_q <= s1_pg_q;
       s2_gen_lo_q <= s1_lo_q;
+      s2_gen_vc_q <= s1_vc_q;
     end
 
-    // S1c: direct one-hot write (zero comb decode, 86-bit local load per bit!)
     for (int e = 0; e < TBL_ENTRIES; e++) begin
       if (s2_wr_oh_q[e]) begin
         tbl_q[e] <= s2_wr_data_q;
@@ -474,6 +489,7 @@ module vela_l1d_berti #(
     if (s1c_do_gen_c) begin
       gen_pg_q <= s2_gen_pg_q;
       gen_lo_q <= s2_gen_lo_q;
+      gen_vc_q <= s2_gen_vc_q;
       gen_d_q  <= s1c_best_d_c;
     end else if (s2_step_done_c && s2_in_bounds_c) begin
       gen_lo_q <= s2_nxt_lo_c;
@@ -485,7 +501,7 @@ module vela_l1d_berti #(
     end
   end
 
-  wire unused_berti_ok = (^train_pc_i[VELA_XLEN-1:13]) ^ train_pc_i[0] ^ (^train_paddr_i[5:0]) ^
+  wire unused_berti_ok = (^train_pc_i[VELA_XLEN-1:14]) ^ train_pc_i[0] ^ (^train_paddr_i[5:0]) ^
                          dem_miss_i ^ pref_useful_i ^ pref_doa_i ^ pref_red_i ^
-                         (^pf_acc_q) ^ (^pf_probe_cnt_q) ^ (^pf_active_win_q);
+                         train_va_color_i ^ (^pf_acc_q) ^ (^pf_probe_cnt_q) ^ (^pf_active_win_q);
 endmodule

@@ -34,9 +34,12 @@ module vela_rob (
   input  logic [VELA_ROB_W-1:0]                       vpu_wb_rob_idx_i,
   input  logic                                      mem_viol_valid_i,
   input  logic [VELA_ROB_W-1:0]                       mem_viol_rob_idx_i,
+  input  logic                                      std_done_valid_i,
+  input  logic [VELA_ROB_W-1:0]                       std_done_rob_idx_i,
   output logic                                      mem_replay_o,
   output logic [VELA_XLEN-1:0]                        mem_replay_pc_o,
   output logic                                      commit_store_o,
+  output logic [2:0]                                commit_store_cnt_o,
   output logic [VELA_SQ_W-1:0]                        commit_sq_idx_o,
   output logic                                      commit_load_o,
   output logic [2:0]                                commit_load_cnt_o,
@@ -95,7 +98,7 @@ module vela_rob (
   output logic [VELA_COMMIT_W-1:0]                    commit_is_dfg_pin_o,
   output logic                                      fuse_replay_suppress_o,
 
-  // RVFI PRF readback for zero-cycle MOVE_ELIM (omitted when VELA_NO_RVFI is defined)
+  // Simulation-only RVFI PRF readback for zero-cycle MOVE_ELIM (0 gates in RTL coding)
   output logic [VELA_COMMIT_W-1:0][VELA_PRF_W-1:0]      me_rvfi_pd_o,
   input  logic [VELA_COMMIT_W-1:0][VELA_XLEN-1:0]       me_rvfi_data_i,
 
@@ -287,6 +290,7 @@ module vela_rob (
     vec_dirty_o          = 1'b0;
     retire_pop_cnt       = 3'd0;
     commit_store_o       = 1'b0;
+    commit_store_cnt_o   = 3'd0;
     commit_sq_idx_o      = {VELA_SQ_W{1'b0}};
     commit_load_o        = 1'b0;
     commit_load_cnt_o    = 3'd0;
@@ -555,8 +559,6 @@ module vela_rob (
                 ((rvfi_idx + need_slots) <= VELA_COMMIT_W[2:0])) begin
               if (ek.mem_replay || ek.exc_valid || (ek.fu_cat == FU_CSR) || (ek.fu_cat == FU_SYS)) begin
                 stop_commit = 1'b1;
-              end else if (ek.is_store && store_seen) begin
-                stop_commit = 1'b1;
               end else if (ek.is_serial && (k > 0)) begin
                 stop_commit = 1'b1;
               end else begin
@@ -601,9 +603,12 @@ module vela_rob (
                 end
 
                 if (ek.is_store) begin
-                  store_seen      = 1'b1;
-                  commit_store_o  = 1'b1;
-                  commit_sq_idx_o = ek.sq_idx;
+                  if (!store_seen) begin
+                    commit_sq_idx_o = ek.sq_idx;
+                  end
+                  store_seen         = 1'b1;
+                  commit_store_o     = 1'b1;
+                  commit_store_cnt_o = commit_store_cnt_o + 3'd1;
                 end
                 if (ek.is_load) begin
                   commit_load_o     = 1'b1;
@@ -658,7 +663,7 @@ module vela_rob (
                       end else if (ek.fused_type == FUSE_LUI_LD) begin
                         val_a = {{32{ek.fused_hi20[19]}}, ek.fused_hi20, 12'd0};
                       end else if (ek.fused_type == FUSE_DFG_ALU) begin
-                        val_a = ek.exc_tval; // RVFI-only intermediate producer result (omitted when VELA_NO_RVFI is defined)
+                        val_a = ek.exc_tval; // Sim-only intermediate producer result (0 gates in RTL coding)
                       end else begin
                         val_a = ek.exc_tval - {{32{ek.imm[31]}}, ek.imm}; // Sim-only non-fault base + (idx<<k)
                       end
@@ -798,6 +803,9 @@ module vela_rob (
       if (cdb_wb_i[c].valid) begin
         done_d[cdb_wb_i[c].rob_idx] = 1'b1;
       end
+    end
+    if (std_done_valid_i) begin
+      done_d[std_done_rob_idx_i] = 1'b1;
     end
   end
 

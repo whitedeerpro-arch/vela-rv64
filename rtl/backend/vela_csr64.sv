@@ -252,7 +252,7 @@ module vela_csr64 (
     case (csr_addr_i)
       // Machine RO info
       CSR_MVENDORID:     csr_old_val = 64'h0000_0000_0000_0000;
-      CSR_MARCHID:       csr_old_val = 64'h0000_0000_564C_0001; // "VL" v1
+      CSR_MARCHID:       csr_old_val = 64'h0000_0000_564C_0001; // "JS" v1
       CSR_MIMPID:        csr_old_val = 64'h0000_0000_0001_0000;
       CSR_MHARTID:       csr_old_val = 64'h0000_0000_0000_0000;
       CSR_MCONFIGPTR:    csr_old_val = 64'h0000_0000_0000_0000;

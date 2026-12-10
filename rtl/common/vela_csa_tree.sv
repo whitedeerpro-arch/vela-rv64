@@ -3,7 +3,7 @@
 //
 // Reduces N_IN rows (W bits each, modulo 2^W) to N_OUT rows using layers of full-width
 // 3:2 counters (every complete triple of rows -> sum row + carry row << 1; leftover rows
-// pass through). Constant/zero bits simplify away cleanly, so sparse partial-product
+// pass through). Constant/zero bits are folded by RTL coding, so sparse partial-product
 // matrices (e.g. Booth rows) cost only the populated columns. Depth = ceil(log1.5(N_IN/N_OUT)).
 // Rows are packed into one vector: row r occupies rows_i[r*W +: W].
 

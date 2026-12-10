@@ -34,15 +34,26 @@ module vela_bpu_v2 #(
   parameter bit CFG_MP_PERC   = 1'b1, // 1=Multiperspective Perceptron + online meta-weighted fusion
   parameter bit CFG_RUNLTS    = 1'b1, // 1=Whole-RF RUNLTS data-aware perspective via wb_dig_i
   parameter bit CFG_ITTAGE          = 1'b1, // 1=4-table geometric ITTAGE (4x64 / 4x128)
-  parameter bit CFG_BPU_64K         = 1'b0, // 1=Full ~56 KB table capacity; 0=Compact ~26 KB
+  parameter bit CFG_BPU_64K         = 1'b0, // 1=Full ~56 KB M3 SRAM-class capacity; 0=Compact ~26 KB
   parameter bit CFG_UNALIGNED_FETCH = 1'b0, // 1=Unaligned 16B within-64B fetch window (exact start_pc FTB)
-  parameter bit CFG_VAL_AWARE       = 1'b0  // 1=Value-aware TAGE protection (protect heavy-cost branches)
+  parameter bit CFG_VAL_AWARE       = 1'b0, // 1=Value-aware TAGE protection (protect heavy-cost branches)
+  parameter bit CFG_SILENT_GHR      = 1'b1, // M18 T1A: Zero-bubble silent GHR forward on NT S1/S2 GHR-only mismatch
+  parameter bit CFG_UFTB_FIX        = 1'b1, // M18 T1B: Fix uFTB tag-check sync, anti-S3 ping-pong, taken-only refill, priority
+  parameter bit CFG_TAGE_FIX        = 1'b1, // M18 T1C: Fix TAGE len-scaled PHR + PC salt + 16E use_alt + ITTAGE L=0 g[0] bug
+  parameter bit CFG_SC_GATE         = 1'b1, // M18 T1D: Confidence-gated S3 MP-Perceptron override over strong TAGE
+  parameter bit CFG_UFTB_SA         = 1'b1, // M18 T2A: 1=4-Way Set-Associative SRAM-mappable uFTB (16b tag); 0=Legacy FA
+  parameter int CFG_UFTB_SETS       = 128,  // M18 T2A: Sets when CFG_UFTB_SA=1 (128->512E default, 64->256E compact)
+  parameter int CFG_FTB_SETS        = 2048, // M18 T2B: Main FTB sets override (2048->8192E default, 1024->4096E compact, 0=legacy)
+  parameter bit CFG_FTB_TAG16       = 1'b1, // M18 T2B: 1=16-bit full-coverage bijective XOR-folded FTB tag; 0=12-bit legacy
+  parameter bit CFG_TAGE_BIG        = 1'b1, // M18 T2C: 1=8-Table x 2048E TAGE (L={4,9,18,36,72,144,240,320}, 12b tag) + 16K Bimodal
+  parameter bit CFG_ITTAGE_BIG      = 1'b1  // M18 T2D: 1=6-Table x 256E ITTAGE (L={0,4,12,28,64,128}, 12b tag)
 ) (
   input  logic                                    clk_i,
   input  logic                                    rst_ni,
   input  logic                                    flush_i,
   input  logic [VELA_XLEN-1:0]                      flush_pc_i,
   input  br_redir_t                               br_redir_i,
+  input  ifu_phantom_redir_t                      ifu_phantom_redir_i,
   input  logic [VELA_PC_HW_W-1:0]                   redir_start_pc_i,
   input  logic [VELA_BPU_META_W-1:0]                redir_meta_i,
   input  bpu_train_t                              train_i,
@@ -69,23 +80,27 @@ module vela_bpu_v2 #(
   localparam int SNAP_ENTRIES = VELA_FTQ_ENTRIES;              // 32 (1:1 bijection with FTQ)
   localparam int SNAP_W       = VELA_FTQ_W;                    // 5
 
-  // S1: 32/64-entry Fully-Associative 2-Slot uFTB
-  localparam int UFTB_ENTRIES = CFG_BPU_64K ? 64 : 32;
-  localparam int UFTB_IDX_W   = CFG_BPU_64K ? 6  : 5;
+  // S1: Legacy 32/64-entry FA uFTB OR M18 4-Way Set-Associative SRAM-mappable uFTB (256E/512E, 16b tag)
+  localparam int UFTB_ENTRIES    = CFG_UFTB_SA ? 4 : (CFG_BPU_64K ? 64 : 32);
+  localparam int UFTB_IDX_W      = CFG_UFTB_SA ? 2 : (CFG_BPU_64K ? 6  : 5);
+  localparam int UFTB_SA_SETS    = CFG_UFTB_SA ? CFG_UFTB_SETS : 16;
+  localparam int UFTB_SA_SET_W   = $clog2(UFTB_SA_SETS);
+  localparam int UFTB_SA_WAYS    = 4;
+  localparam int UFTB_SA_TAG_W   = 16;
 
-  // S2: 1024/2048-entry (256/512 sets x 4 ways) Main FTB
-  localparam int BTB_SETS     = CFG_BPU_64K ? 512 : 256;
-  localparam int BTB_SET_W    = CFG_BPU_64K ? 9   : 8;
-  localparam int BTB_WAYS     = 4;
-  localparam int BTB_TAG_W    = 12;
+  // S2: Main FTB (Legacy 1024/2048E or M18 4096E/8192E, 4-way, 12b or 16b full-coverage tag)
+  localparam int BTB_SETS        = (CFG_FTB_SETS > 0) ? CFG_FTB_SETS : (CFG_BPU_64K ? 512 : 256);
+  localparam int BTB_SET_W       = $clog2(BTB_SETS);
+  localparam int BTB_WAYS        = 4;
+  localparam int BTB_TAG_W       = CFG_FTB_TAG16 ? 16 : 12;
 
-  // S2: 4K/8K x 2b Bimodal + 6-Table Geometric TAGE (512/1024 entries/table, 11b tag)
-  localparam int BIM_ENTRIES  = CFG_BPU_64K ? 8192 : 4096;
-  localparam int BIM_IDX_W    = CFG_BPU_64K ? 13   : 12;
-  localparam int TAGE_NT      = 6;
-  localparam int TAGE_ENTRIES = CFG_BPU_64K ? 1024 : 512;
-  localparam int TAGE_IDX_W   = CFG_BPU_64K ? 10   : 9;
-  localparam int TAGE_TAG_W   = 11;
+  // S2: Bimodal (4K/8K/16K x 2b) + Geometric TAGE (6x512/1024 11b-tag OR 8x2048 12b-tag)
+  localparam int BIM_ENTRIES     = CFG_TAGE_BIG ? 16384 : (CFG_BPU_64K ? 8192 : 4096);
+  localparam int BIM_IDX_W       = CFG_TAGE_BIG ? 14    : (CFG_BPU_64K ? 13   : 12);
+  localparam int TAGE_NT         = CFG_TAGE_BIG ? 8 : 6;
+  localparam int TAGE_ENTRIES    = CFG_TAGE_BIG ? 2048 : (CFG_BPU_64K ? 1024 : 512);
+  localparam int TAGE_IDX_W      = CFG_TAGE_BIG ? 11   : (CFG_BPU_64K ? 10   : 9);
+  localparam int TAGE_TAG_W      = CFG_TAGE_BIG ? 12 : 11;
 
   // S2: 32/64-entry Loop Predictor
   localparam int LOOP_ENTRIES = CFG_BPU_64K ? 64 : 32;
@@ -108,11 +123,11 @@ module vela_bpu_v2 #(
   localparam int WRF_GATES    = 64;
   localparam int WRF_GATE_W   = 6;
 
-  // S3: 4-Table Geometric ITTAGE (4 x 64/128 entries, 10b tag)
-  localparam int ITT_NT       = 4;
-  localparam int ITT_ENTRIES  = CFG_BPU_64K ? 128 : 64;
-  localparam int ITT_IDX_W    = CFG_BPU_64K ? 7   : 6;
-  localparam int ITT_TAG_W    = 10;
+  // S3: Geometric ITTAGE (Legacy 4x64/128 10b-tag L={0,4,12,28} OR M18 6x256 12b-tag L={0,4,12,28,64,128})
+  localparam int ITT_NT       = CFG_ITTAGE_BIG ? 6   : 4;
+  localparam int ITT_ENTRIES  = CFG_ITTAGE_BIG ? 256 : (CFG_BPU_64K ? 128 : 64);
+  localparam int ITT_IDX_W    = CFG_ITTAGE_BIG ? 8   : (CFG_BPU_64K ? 7   : 6);
+  localparam int ITT_TAG_W    = CFG_ITTAGE_BIG ? 12  : 10;
 
   typedef struct packed {
     logic [BLK_TAG_W-1:0]      blk_tag;
@@ -129,6 +144,22 @@ module vela_bpu_v2 #(
     logic [VELA_PC_HW_W-1:0]     s1_tgt;
     logic [1:0]                s1_ctr;
   } uftb_entry_t;
+
+  typedef struct packed {
+    logic [UFTB_SA_TAG_W-1:0]  tag;
+    logic                      s0_valid;
+    logic [VELA_FETCH_OFF_W-1:0] s0_off;
+    logic                      s0_rvc;
+    logic [2:0]                s0_type;
+    logic [VELA_PC_HW_W-1:0]     s0_tgt;
+    logic [1:0]                s0_ctr;
+    logic                      s1_valid;
+    logic [VELA_FETCH_OFF_W-1:0] s1_off;
+    logic                      s1_rvc;
+    logic [2:0]                s1_type;
+    logic [VELA_PC_HW_W-1:0]     s1_tgt;
+    logic [1:0]                s1_ctr;
+  } uftb_sa_entry_t;
 
   typedef struct packed {
     logic [BTB_TAG_W-1:0]      tag;
@@ -190,7 +221,7 @@ module vela_bpu_v2 #(
     logic                      s0_rvc;
     logic [2:0]                s0_type;
     logic [VELA_PC_HW_W-1:0]     s0_tgt;
-    logic [2:0]                s0_prov_bank;
+    logic [3:0]                s0_prov_bank;
     logic                      s0_prov_dir;
     logic                      s0_alt_dir;
     logic                      s0_prov_weak;
@@ -202,7 +233,7 @@ module vela_bpu_v2 #(
     logic                      s1_rvc;
     logic [2:0]                s1_type;
     logic [VELA_PC_HW_W-1:0]     s1_tgt;
-    logic [2:0]                s1_prov_bank;
+    logic [3:0]                s1_prov_bank;
     logic                      s1_prov_dir;
     logic                      s1_alt_dir;
     logic                      s1_prov_weak;
@@ -245,16 +276,19 @@ module vela_bpu_v2 #(
   assign cnt_s3_ovrd_o     = cnt_s3_ovrd_q;
   assign cnt_runlts_flip_o = cnt_runlts_flip_q;
 
-  // S1 uFTB Control
-  logic [UFTB_ENTRIES-1:0]              uftb_valid_q;
-  logic [UFTB_ENTRIES-2:0]              uftb_plru_q; // 31-bit binary tree PLRU
+  // S1 uFTB Control (Legacy FA + M18 4-Way Set-Associative)
+  logic [UFTB_ENTRIES-1:0]                       uftb_valid_q;
+  logic [UFTB_ENTRIES-2:0]                       uftb_plru_q;
+  logic [UFTB_SA_SETS-1:0][UFTB_SA_WAYS-1:0]     uftb_sa_valid_q;
+  logic [UFTB_SA_SETS-1:0][2:0]                  uftb_sa_plru_q;
 
   // S2 Main FTB / Bimodal / TAGE / Loop Control
   logic [BTB_SETS-1:0][BTB_WAYS-1:0]    btb_valid_q;
   logic [BTB_SETS-1:0][2:0]             btb_plru_q;
   logic [BIM_ENTRIES-1:0][1:0]          bim_q;
-  logic [TAGE_NT-1:0][TAGE_ENTRIES-1:0] tage_valid_q;
+  logic [7:0][TAGE_ENTRIES-1:0]         tage_valid_q;
   logic [3:0]                           use_alt_on_na_q;
+  logic [3:0]                           use_alt_tbl_q [0:15];
   logic [7:0]                           alloc_lfsr_q;
   logic [7:0]                           tage_br_cnt_q;
   logic [TAGE_IDX_W-1:0]                tage_scrub_row_q;
@@ -274,17 +308,18 @@ module vela_bpu_v2 #(
   logic [2:0]                           wrf_last_abi_q; // 0=none, 1=a0, 2=a1, 3=a2, 4=t0, 5=s0
   logic signed [3:0]                    wrf_seq_gate_q [0:WRF_GATES-1];
   logic signed [3:0]                    wrf_abi_gate_q [0:WRF_GATES-1];
-  logic [ITT_NT-1:0][ITT_ENTRIES-1:0]   itt_valid_q;
+  logic [5:0][ITT_ENTRIES-1:0]          itt_valid_q;
   logic [MP_NT-1:0][MP_ENTRIES-1:0]     mp_valid_q;
   logic [WRF_ENTRIES-1:0]               wrf_seq_valid_q;
   logic [WRF_ENTRIES-1:0]               wrf_abi_valid_q;
   logic [LHT_ENTRIES-1:0]               lht_valid_q;
 
   // ==========================================================================
-  // 3. Large Payload Arrays (Unreset to minimize reset fanout)
+  // 3. Large Payload Arrays (Unreset for Optimal DFF Mapping)
   // ==========================================================================
-  uftb_entry_t                          uftb_data_q [0:UFTB_ENTRIES-1];
-  logic [VELA_PC_HW_W-1:0]                ras_q       [0:VELA_RAS_DEPTH-1];
+  uftb_entry_t                          uftb_data_q    [0:UFTB_ENTRIES-1];
+  uftb_sa_entry_t [UFTB_SA_WAYS-1:0]    uftb_sa_data_q [0:UFTB_SA_SETS-1];
+  logic [VELA_PC_HW_W-1:0]                ras_q          [0:VELA_RAS_DEPTH-1];
 
   ftb_payload_t [BTB_WAYS-1:0]          btb_data_q  [0:BTB_SETS-1];
   tage_entry_t                          tage_t0_q   [0:TAGE_ENTRIES-1];
@@ -293,6 +328,10 @@ module vela_bpu_v2 #(
   tage_entry_t                          tage_t3_q   [0:TAGE_ENTRIES-1];
   tage_entry_t                          tage_t4_q   [0:TAGE_ENTRIES-1];
   tage_entry_t                          tage_t5_q   [0:TAGE_ENTRIES-1];
+  localparam int TAGE_EXT_N = CFG_TAGE_BIG ? TAGE_ENTRIES : 2;
+  localparam int TAGE_EXT_W = CFG_TAGE_BIG ? TAGE_IDX_W : 1;
+  tage_entry_t                          tage_t6_q   [0:TAGE_EXT_N-1];
+  tage_entry_t                          tage_t7_q   [0:TAGE_EXT_N-1];
 
   logic [LOOP_TAG_W-1:0]                loop_tag_q        [0:LOOP_ENTRIES-1];
   logic [7:0]                           loop_train_iter_q [0:LOOP_ENTRIES-1];
@@ -313,13 +352,17 @@ module vela_bpu_v2 #(
   logic signed [5:0]                    sc_wrf_seq_q  [0:WRF_ENTRIES-1];
   logic signed [5:0]                    sc_wrf_abi_q  [0:WRF_ENTRIES-1];
 
-  // S3 4-Table Geometric ITTAGE
+  // S3 4/6-Table Geometric ITTAGE
   ittage_entry_t                        itt_t0_q      [0:ITT_ENTRIES-1];
   ittage_entry_t                        itt_t1_q      [0:ITT_ENTRIES-1];
   ittage_entry_t                        itt_t2_q      [0:ITT_ENTRIES-1];
   ittage_entry_t                        itt_t3_q      [0:ITT_ENTRIES-1];
+  localparam int ITT_EXT_N = CFG_ITTAGE_BIG ? ITT_ENTRIES : 2;
+  localparam int ITT_EXT_W = CFG_ITTAGE_BIG ? ITT_IDX_W : 1;
+  ittage_entry_t                        itt_t4_q      [0:ITT_EXT_N-1];
+  ittage_entry_t                        itt_t5_q      [0:ITT_EXT_N-1];
 
-  // 32-Entry Exact Snapshot Table (indexed by snap_id = pred_o.meta[4:0])
+  // 64-Entry Exact Snapshot Table (indexed by snap_id[5:0] = {meta[122], meta[4:0]})
   logic [GHR_W-1:0]                     snap_ghr_q        [0:SNAP_ENTRIES-1];
   logic [PHR_W-1:0]                     snap_phr_q        [0:SNAP_ENTRIES-1];
   logic [VELA_RAS_W-1:0]                  snap_ras_tos_q    [0:SNAP_ENTRIES-1];
@@ -436,7 +479,7 @@ module vela_bpu_v2 #(
     end
   endfunction
 
-  // XOR-Folding Functions for 320-bit GHR (constant-index folding, zero variable part-selects)
+  // XOR-Folding Functions for 320-bit GHR (zero variable part-selects -> Verilator & tooling clean)
   function automatic logic [8:0] fold_ghr_9(input logic [GHR_W-1:0] g, input int len);
     logic [8:0] res;
     res = 9'd0;
@@ -464,6 +507,15 @@ module vela_bpu_v2 #(
     fold_ghr_10 = res;
   endfunction
 
+  function automatic logic [11:0] fold_ghr_12(input logic [GHR_W-1:0] g, input int len);
+    logic [11:0] res;
+    res = 12'd0;
+    for (int b = 0; b < GHR_W; b++) begin
+      if (b < len) res[b % 12] = res[b % 12] ^ g[b];
+    end
+    fold_ghr_12 = res;
+  endfunction
+
   function automatic logic [7:0] fold_ghr_8(input logic [GHR_W-1:0] g, input int len);
     logic [7:0] res;
     res = 8'd0;
@@ -471,6 +523,24 @@ module vela_bpu_v2 #(
       if (b < len) res[b % 8] = res[b % 8] ^ g[b];
     end
     fold_ghr_8 = res;
+  endfunction
+
+  function automatic logic [7:0] fold_phr_8(input logic [PHR_W-1:0] p, input int len);
+    logic [7:0] res;
+    res = 8'd0;
+    for (int b = 0; b < PHR_W; b++) begin
+      if (b < len) res[b % 8] = res[b % 8] ^ p[b];
+    end
+    fold_phr_8 = res;
+  endfunction
+
+  function automatic logic [11:0] fold_phr_12(input logic [PHR_W-1:0] p, input int len);
+    logic [11:0] res;
+    res = 12'd0;
+    for (int b = 0; b < PHR_W; b++) begin
+      if (b < len) res[b % 12] = res[b % 12] ^ p[b];
+    end
+    fold_phr_12 = res;
   endfunction
 
   function automatic logic [5:0] fold_ghr_6(input logic [GHR_W-1:0] g, input int len);
@@ -500,23 +570,82 @@ module vela_bpu_v2 #(
     fold_phr_10 = res;
   endfunction
 
-  // TAGE Index & Tag Calculations (512 or 1024 entries, 11-bit tags)
+  // TAGE Index & Tag Calculations (512 / 1024 / 2048 entries, 11-bit or 12-bit tags)
   /* verilator lint_off UNUSED */
   function automatic logic [TAGE_IDX_W-1:0] calc_tage_idx(
     input logic [17:0]           pc_lo,
     input logic [GHR_W-1:0]      g,
     input logic [PHR_W-1:0]      p,
-    input int                    len
+    input int                    len,
+    input int                    t_id
   );
-    logic [9:0] f10;
-    logic [9:0] f9_ext;
-    logic [9:0] p_f10;
-    logic [8:0] p_f9;
-    p_f10         = p[9:0] ^ p[19:10] ^ {6'd0, p[23:20]};
-    p_f9          = p[8:0] ^ p[17:9] ^ {3'd0, p[23:18]};
-    f10           = pc_lo[9:0] ^ {2'd0, pc_lo[17:10]} ^ fold_ghr_10(g, len) ^ p_f10;
-    f9_ext        = {1'b0, (pc_lo[8:0] ^ pc_lo[17:9] ^ fold_ghr_9(g, len) ^ p_f9)};
-    calc_tage_idx = CFG_BPU_64K ? f10[TAGE_IDX_W-1:0] : f9_ext[TAGE_IDX_W-1:0];
+    logic [10:0] f11;
+    logic [10:0] p_f11;
+    logic [10:0] pc_m11;
+    logic [10:0] f10_ext;
+    logic [10:0] f9_ext;
+    logic [9:0]  p_f10;
+    logic [8:0]  p_f9;
+    logic [9:0]  pc_m10;
+    logic [8:0]  pc_m9;
+    if (CFG_TAGE_FIX || CFG_TAGE_BIG) begin
+      // Scale PHR length cleanly to geometric history length (zero distant PHR noise in short tables!)
+      if      (len <= 6)  p_f11 = 11'd0;
+      else if (len <= 18) p_f11 = {7'd0, p[3:0]};
+      else if (len <= 40) p_f11 = {1'b0, p[9:0]};
+      else                p_f11 = p[10:0] ^ p[21:11] ^ {9'd0, p[23:22]};
+
+      if      (len <= 6)  p_f10 = 10'd0;
+      else if (len <= 18) p_f10 = {6'd0, p[3:0]};
+      else if (len <= 40) p_f10 = p[9:0];
+      else                p_f10 = p[9:0] ^ p[19:10] ^ {6'd0, p[23:20]};
+
+      if      (len <= 6)  p_f9  = 9'd0;
+      else if (len <= 18) p_f9  = {5'd0, p[3:0]};
+      else if (len <= 40) p_f9  = p[8:0];
+      else                p_f9  = p[8:0] ^ p[17:9] ^ {3'd0, p[23:18]};
+
+      // Per-table PC rotation salt prevents identical PC-hash collisions across TAGE tables
+      case (t_id)
+        0:       pc_m11 = pc_lo[10:0] ^ {4'd0, pc_lo[17:11]};
+        1:       pc_m11 = pc_lo[11:1] ^ {3'd0, pc_lo[17:12], pc_lo[0], 1'b0};
+        2:       pc_m11 = pc_lo[12:2] ^ {2'd0, pc_lo[17:13], pc_lo[1:0], 2'd0};
+        3:       pc_m11 = pc_lo[13:3] ^ {1'd0, pc_lo[17:14], pc_lo[2:0], 3'd0};
+        4:       pc_m11 = pc_lo[14:4] ^ {pc_lo[17:15], pc_lo[3:0], 4'd0};
+        5:       pc_m11 = pc_lo[15:5] ^ {pc_lo[17:16], pc_lo[4:0], 4'd0};
+        6:       pc_m11 = pc_lo[16:6] ^ {pc_lo[17], pc_lo[5:0], 4'd0};
+        default: pc_m11 = pc_lo[17:7] ^ {pc_lo[6:0], 4'd0};
+      endcase
+      case (t_id)
+        0:       pc_m10 = pc_lo[9:0]  ^ {2'd0, pc_lo[17:10]};
+        1:       pc_m10 = pc_lo[10:1] ^ {1'd0, pc_lo[17:11], pc_lo[0], 1'b0};
+        2:       pc_m10 = pc_lo[11:2] ^ {pc_lo[17:12], pc_lo[1:0], 2'd0};
+        3:       pc_m10 = pc_lo[12:3] ^ {pc_lo[17:13], pc_lo[2:0], 2'd0};
+        4:       pc_m10 = pc_lo[13:4] ^ {pc_lo[17:14], pc_lo[3:0], 2'd0};
+        default: pc_m10 = pc_lo[14:5] ^ {pc_lo[17:15], pc_lo[4:0], 2'd0};
+      endcase
+      case (t_id)
+        0:       pc_m9  = pc_lo[8:0]  ^ pc_lo[17:9];
+        1:       pc_m9  = pc_lo[9:1]  ^ {pc_lo[17:10], pc_lo[0]};
+        2:       pc_m9  = pc_lo[10:2] ^ {pc_lo[17:11], pc_lo[1:0]};
+        3:       pc_m9  = pc_lo[11:3] ^ {pc_lo[17:12], pc_lo[2:0]};
+        4:       pc_m9  = pc_lo[12:4] ^ {pc_lo[17:13], pc_lo[3:0]};
+        default: pc_m9  = pc_lo[13:5] ^ {pc_lo[17:14], pc_lo[4:0]};
+      endcase
+    end else begin
+      p_f11  = p[10:0] ^ p[21:11] ^ {9'd0, p[23:22]};
+      p_f10  = p[9:0] ^ p[19:10] ^ {6'd0, p[23:20]};
+      p_f9   = p[8:0] ^ p[17:9] ^ {3'd0, p[23:18]};
+      pc_m11 = pc_lo[10:0] ^ {4'd0, pc_lo[17:11]};
+      pc_m10 = pc_lo[9:0] ^ {2'd0, pc_lo[17:10]};
+      pc_m9  = pc_lo[8:0] ^ pc_lo[17:9];
+    end
+    f11           = pc_m11 ^ fold_ghr_11(g, len) ^ p_f11;
+    f10_ext       = {1'b0, (pc_m10 ^ fold_ghr_10(g, len) ^ p_f10)};
+    f9_ext        = {2'b0, (pc_m9  ^ fold_ghr_9(g, len)  ^ p_f9)};
+    if (CFG_TAGE_BIG)       calc_tage_idx = f11[TAGE_IDX_W-1:0];
+    else if (CFG_BPU_64K)   calc_tage_idx = f10_ext[TAGE_IDX_W-1:0];
+    else                    calc_tage_idx = f9_ext[TAGE_IDX_W-1:0];
   endfunction
 
   function automatic logic [TAGE_TAG_W-1:0] calc_tage_tag(
@@ -524,36 +653,61 @@ module vela_bpu_v2 #(
     input logic [GHR_W-1:0]      g,
     input int                    len
   );
+    logic [11:0] t12;
+    logic [11:0] t11_ext;
+    logic [11:0] c12;
     logic [10:0] csr1;
     logic [9:0]  csr2;
+    c12           = fold_ghr_12(g, len);
     csr1          = fold_ghr_11(g, len);
     csr2          = fold_ghr_10(g, len);
-    calc_tage_tag = pc_lo[10:0] ^ pc_lo[17:7] ^ csr1 ^ {csr2, 1'b0};
+    t12           = pc_lo[11:0] ^ {pc_lo[17:12], pc_lo[5:0]} ^ c12 ^ {csr1, 1'b0};
+    t11_ext       = {1'b0, (pc_lo[10:0] ^ pc_lo[17:7] ^ csr1 ^ {csr2, 1'b0})};
+    calc_tage_tag = CFG_TAGE_BIG ? t12[TAGE_TAG_W-1:0] : t11_ext[TAGE_TAG_W-1:0];
   endfunction
 
-  // ITTAGE Index & Tag Calculations (64 or 128 entries, 10-bit tags, L = {0, 4, 12, 28})
-  // Note: PHR is rotated relative to GHR so GHR and PHR never cancel in idx or tag.
+  // ITTAGE Index & Tag Calculations (64/128/256 entries, 10/12-bit tags, L={0,4,12,28[,64,128]})
   function automatic logic [ITT_IDX_W-1:0] calc_itt_idx(
-    input logic [11:0]           pc_lo,
+    input logic [15:0]           pc_lo,
     input logic [GHR_W-1:0]      g,
     input logic [PHR_W-1:0]      p,
     input int                    len
   );
+    logic [7:0] gf8;
+    logic [7:0] pf8;
+    logic [7:0] full8;
     logic [5:0] gf;
     logic [5:0] pf;
     logic [5:0] base6;
-    logic [6:0] full7;
-    if (len == 0) begin
-      base6 = pc_lo[5:0] ^ pc_lo[11:6];
-    end else if (len == 4) begin
-      base6 = pc_lo[5:0] ^ pc_lo[11:6] ^ {p[1:0], g[3:0]};
+    logic [7:0] full7_ext;
+    if (CFG_ITTAGE_BIG) begin
+      if (len == 0) begin
+        full8 = pc_lo[7:0] ^ pc_lo[15:8];
+      end else if (len == 4) begin
+        full8 = pc_lo[7:0] ^ pc_lo[15:8] ^ {p[3:0], g[3:0]};
+      end else begin
+        gf8   = fold_ghr_8(g, len);
+        pf8   = fold_phr_8(p, len);
+        full8 = pc_lo[7:0] ^ pc_lo[15:8] ^ gf8 ^ {pf8[3:0], pf8[7:4]};
+      end
+      calc_itt_idx = full8[ITT_IDX_W-1:0];
     end else begin
-      gf    = fold_ghr_6(g, len);
-      pf    = fold_phr_6(p, len);
-      base6 = pc_lo[5:0] ^ pc_lo[11:6] ^ gf ^ {pf[2:0], pf[5:3]};
+      if (len == 0) begin
+        base6 = pc_lo[5:0] ^ pc_lo[11:6];
+      end else if (len == 4) begin
+        base6 = pc_lo[5:0] ^ pc_lo[11:6] ^ {p[1:0], g[3:0]};
+      end else begin
+        gf    = fold_ghr_6(g, len);
+        pf    = fold_phr_6(p, len);
+        base6 = pc_lo[5:0] ^ pc_lo[11:6] ^ gf ^ {pf[2:0], pf[5:3]};
+      end
+      if (CFG_TAGE_FIX && (len == 0)) begin
+        full7_ext = {1'b0, (pc_lo[6] ^ pc_lo[0]), base6};
+      end else begin
+        full7_ext = {1'b0, (pc_lo[6] ^ pc_lo[0] ^ g[0]), base6};
+      end
+      calc_itt_idx = full7_ext[ITT_IDX_W-1:0];
     end
-    full7        = {pc_lo[6] ^ pc_lo[0] ^ g[0], base6};
-    calc_itt_idx = full7[ITT_IDX_W-1:0];
   endfunction
 
   function automatic logic [ITT_TAG_W-1:0] calc_itt_tag(
@@ -562,16 +716,30 @@ module vela_bpu_v2 #(
     input logic [PHR_W-1:0]      p,
     input int                    len
   );
-    logic [9:0] gf;
-    logic [9:0] pf;
-    if (len == 0) begin
-      calc_itt_tag = pc_lo[9:0] ^ pc_lo[17:8];
-    end else if (len == 4) begin
-      calc_itt_tag = pc_lo[9:0] ^ pc_lo[17:8] ^ {4'd0, p[1:0], g[3:0]};
+    logic [11:0] gf12, pf12, t12, t10_ext;
+    logic [9:0]  gf, pf;
+    if (CFG_ITTAGE_BIG) begin
+      if (len == 0) begin
+        t12 = pc_lo[11:0] ^ {pc_lo[17:12], pc_lo[5:0]};
+      end else if (len == 4) begin
+        t12 = pc_lo[11:0] ^ {pc_lo[17:12], pc_lo[5:0]} ^ {4'd0, p[3:0], g[3:0]};
+      end else begin
+        gf12 = fold_ghr_12(g, len);
+        pf12 = fold_phr_12(p, len);
+        t12  = pc_lo[11:0] ^ {pc_lo[17:12], pc_lo[5:0]} ^ gf12 ^ {pf12[5:0], pf12[11:6]};
+      end
+      calc_itt_tag = t12[ITT_TAG_W-1:0];
     end else begin
-      gf           = fold_ghr_10(g, len);
-      pf           = fold_phr_10(p, len);
-      calc_itt_tag = pc_lo[9:0] ^ pc_lo[17:8] ^ gf ^ {pf[4:0], pf[9:5]};
+      if (len == 0) begin
+        t10_ext = {2'b0, (pc_lo[9:0] ^ pc_lo[17:8])};
+      end else if (len == 4) begin
+        t10_ext = {2'b0, (pc_lo[9:0] ^ pc_lo[17:8] ^ {4'd0, p[1:0], g[3:0]})};
+      end else begin
+        gf      = fold_ghr_10(g, len);
+        pf      = fold_phr_10(p, len);
+        t10_ext = {2'b0, (pc_lo[9:0] ^ pc_lo[17:8] ^ gf ^ {pf[4:0], pf[9:5]})};
+      end
+      calc_itt_tag = t10_ext[ITT_TAG_W-1:0];
     end
   endfunction
 
@@ -630,13 +798,13 @@ module vela_bpu_v2 #(
 
   // TAGE confidence bucket helper (0=bim_wk, 1=bim_st, 2=t_wk, 3=t_med, 4=t_hi, 5=t_sat)
   function automatic logic [2:0] calc_tage_bkt(
-    input logic [2:0] prov_bank,
+    input logic [3:0] prov_bank,
     input logic [2:0] prov_ctr,
     input logic       bim_strong,
     input logic       use_alt_fired
   );
     logic [1:0] abs_c;
-    if (prov_bank == 3'd0) begin
+    if (prov_bank == 4'd0) begin
       calc_tage_bkt = bim_strong ? 3'd1 : 3'd0;
     end else if (use_alt_fired) begin
       calc_tage_bkt = 3'd2;
@@ -663,14 +831,40 @@ module vela_bpu_v2 #(
     else                     calc_blk_tag = {3'd0, p[VELA_PC_HW_W-1:3]};
   endfunction
 
+  function automatic logic [UFTB_SA_SET_W-1:0] calc_uftb_set(input logic [VELA_PC_HW_W-1:0] p);
+    if (CFG_UNALIGNED_FETCH)
+      calc_uftb_set = p[UFTB_SA_SET_W+2:3] ^ {{(UFTB_SA_SET_W-3){1'b0}}, p[2:0]};
+    else
+      calc_uftb_set = p[UFTB_SA_SET_W+2:3];
+  endfunction
+
+  function automatic logic [UFTB_SA_TAG_W-1:0] calc_uftb_tag(input logic [VELA_PC_HW_W-1:0] p);
+    if (CFG_UNALIGNED_FETCH)
+      calc_uftb_tag = {p[2:0], p[(UFTB_SA_SET_W+3) +: 13] ^ {1'b0, p[VELA_PC_HW_W-1 : VELA_PC_HW_W-12]}};
+    else
+      calc_uftb_tag = p[(UFTB_SA_SET_W+3) +: 16] ^ {4'd0, p[VELA_PC_HW_W-1 : VELA_PC_HW_W-12]};
+  endfunction
+
   function automatic logic [BTB_SET_W-1:0] calc_btb_set(input logic [VELA_PC_HW_W-1:0] p);
-    if (CFG_UNALIGNED_FETCH) calc_btb_set = p[BTB_SET_W-1:0];
-    else                     calc_btb_set = p[BTB_SET_W+2:3];
+    if (CFG_UNALIGNED_FETCH && CFG_FTB_TAG16)
+      calc_btb_set = p[BTB_SET_W+2:3] ^ {{(BTB_SET_W-3){1'b0}}, p[2:0]};
+    else if (CFG_UNALIGNED_FETCH)
+      calc_btb_set = p[BTB_SET_W-1:0];
+    else
+      calc_btb_set = p[BTB_SET_W+2:3];
   endfunction
 
   function automatic logic [BTB_TAG_W-1:0] calc_btb_tag(input logic [VELA_PC_HW_W-1:0] p);
-    if (CFG_UNALIGNED_FETCH) calc_btb_tag = p[20:9] ^ p[32:21];
-    else                     calc_btb_tag = p[22:11] ^ p[34:23];
+    logic [15:0] t16;
+    logic [15:0] t12_ext;
+    if (CFG_UNALIGNED_FETCH) begin
+      t16     = {p[2:0], p[(BTB_SET_W+3) +: 13] ^ {1'b0, p[VELA_PC_HW_W-1 : VELA_PC_HW_W-12]}};
+      t12_ext = {4'd0, (p[20:9] ^ p[32:21])};
+    end else begin
+      t16     = p[(BTB_SET_W+3) +: 16] ^ {4'd0, p[VELA_PC_HW_W-1 : VELA_PC_HW_W-12]};
+      t12_ext = {4'd0, (p[22:11] ^ p[34:23])};
+    end
+    calc_btb_tag = CFG_FTB_TAG16 ? t16[BTB_TAG_W-1:0] : t12_ext[BTB_TAG_W-1:0];
   endfunction
   /* verilator lint_on UNUSED */
 
@@ -689,6 +883,8 @@ module vela_bpu_v2 #(
   logic [3:0]                 s1_rem_hw;
   logic [VELA_PC_HW_W-1:0]      s1_fall_pc;
   logic [BLK_TAG_W-1:0]       s1_blk_tag;
+  logic [UFTB_SA_SET_W-1:0]   s1_uftb_set;
+  logic [UFTB_SA_TAG_W-1:0]   s1_uftb_tag;
   logic                       s1_uftb_hit;
   logic [UFTB_IDX_W-1:0]      s1_uftb_hit_idx;
   uftb_entry_t                s1_uftb_e;
@@ -716,17 +912,41 @@ module vela_bpu_v2 #(
   assign s1_rem_hw      = calc_rem_hw(pc_q);
   assign s1_fall_pc     = pc_q + {{(VELA_PC_HW_W-4){1'b0}}, s1_rem_hw};
   assign s1_blk_tag     = calc_blk_tag(pc_q);
+  assign s1_uftb_set    = calc_uftb_set(pc_q);
+  assign s1_uftb_tag    = calc_uftb_tag(pc_q);
   assign s1_ras_top_val = ras_valid_q[ras_tos_q] ? ras_q[ras_tos_q] : {VELA_PC_HW_W{1'b0}};
 
   always_comb begin
     s1_uftb_hit     = 1'b0;
     s1_uftb_hit_idx = {UFTB_IDX_W{1'b0}};
     s1_uftb_e       = '0;
-    for (int i = 0; i < UFTB_ENTRIES; i++) begin
-      if (uftb_valid_q[i] && (uftb_data_q[i].blk_tag == s1_blk_tag)) begin
-        s1_uftb_hit     = 1'b1;
-        s1_uftb_hit_idx = i[UFTB_IDX_W-1:0];
-        s1_uftb_e       = uftb_data_q[i];
+    if (CFG_UFTB_SA) begin
+      for (int w = 0; w < UFTB_SA_WAYS; w++) begin
+        if (uftb_sa_valid_q[s1_uftb_set][w] && (uftb_sa_data_q[s1_uftb_set][w].tag == s1_uftb_tag)) begin
+          s1_uftb_hit        = 1'b1;
+          s1_uftb_hit_idx    = w[UFTB_IDX_W-1:0];
+          s1_uftb_e.blk_tag  = s1_blk_tag;
+          s1_uftb_e.s0_valid = uftb_sa_data_q[s1_uftb_set][w].s0_valid;
+          s1_uftb_e.s0_off   = uftb_sa_data_q[s1_uftb_set][w].s0_off;
+          s1_uftb_e.s0_rvc   = uftb_sa_data_q[s1_uftb_set][w].s0_rvc;
+          s1_uftb_e.s0_type  = uftb_sa_data_q[s1_uftb_set][w].s0_type;
+          s1_uftb_e.s0_tgt   = uftb_sa_data_q[s1_uftb_set][w].s0_tgt;
+          s1_uftb_e.s0_ctr   = uftb_sa_data_q[s1_uftb_set][w].s0_ctr;
+          s1_uftb_e.s1_valid = uftb_sa_data_q[s1_uftb_set][w].s1_valid;
+          s1_uftb_e.s1_off   = uftb_sa_data_q[s1_uftb_set][w].s1_off;
+          s1_uftb_e.s1_rvc   = uftb_sa_data_q[s1_uftb_set][w].s1_rvc;
+          s1_uftb_e.s1_type  = uftb_sa_data_q[s1_uftb_set][w].s1_type;
+          s1_uftb_e.s1_tgt   = uftb_sa_data_q[s1_uftb_set][w].s1_tgt;
+          s1_uftb_e.s1_ctr   = uftb_sa_data_q[s1_uftb_set][w].s1_ctr;
+        end
+      end
+    end else begin
+      for (int i = 0; i < UFTB_ENTRIES; i++) begin
+        if (uftb_valid_q[i] && (uftb_data_q[i].blk_tag == s1_blk_tag)) begin
+          s1_uftb_hit     = 1'b1;
+          s1_uftb_hit_idx = i[UFTB_IDX_W-1:0];
+          s1_uftb_e       = uftb_data_q[i];
+        end
       end
     end
 
@@ -890,19 +1110,28 @@ module vela_bpu_v2 #(
   assign s2_ghr_s0   = s2_in_ghr;
   assign s2_ghr_s1   = s2_s0_is_br ? {s2_in_ghr[GHR_W-2:0], 1'b0} : s2_in_ghr;
 
-  // 6-Table TAGE Parallel Dual Lookup (T0..T5: L = {6, 16, 36/32, 80, 160, 320})
-  localparam int TAGE_L2 = CFG_LONG_TAGE ? 36 : 32;
+  // 6/8-Table TAGE Parallel Dual Lookup
+  // Legacy: L = {6, 16, 36/32, 80, 160, 320}
+  // CFG_TAGE_BIG: L = {4, 9, 18, 36, 72, 144, 240, 320}
+  localparam int TAGE_L0 = CFG_TAGE_BIG ? 4   : 6;
+  localparam int TAGE_L1 = CFG_TAGE_BIG ? 9   : 16;
+  localparam int TAGE_L2 = CFG_TAGE_BIG ? 18  : (CFG_LONG_TAGE ? 36 : 32);
+  localparam int TAGE_L3 = CFG_TAGE_BIG ? 36  : 80;
+  localparam int TAGE_L4 = CFG_TAGE_BIG ? 72  : 160;
+  localparam int TAGE_L5 = CFG_TAGE_BIG ? 144 : 320;
+  localparam int TAGE_L6 = 240;
+  localparam int TAGE_L7 = 320;
 
   logic [BIM_IDX_W-1:0]               s2_s0_bim_idx, s2_s1_bim_idx;
   logic                               s2_s0_bim_dir, s2_s0_bim_st;
   logic                               s2_s1_bim_dir, s2_s1_bim_st;
-  logic [TAGE_NT-1:0][TAGE_IDX_W-1:0] s2_s0_t_idx, s2_s1_t_idx;
-  logic [TAGE_NT-1:0][TAGE_TAG_W-1:0] s2_s0_t_tag, s2_s1_t_tag;
-  logic [TAGE_NT-1:0]                 s2_s0_t_hit, s2_s1_t_hit;
-  logic [TAGE_NT-1:0][2:0]            s2_s0_t_ctr, s2_s1_t_ctr;
-  logic [TAGE_NT-1:0][1:0]            s2_s0_t_u,   s2_s1_t_u;
+  logic [7:0][TAGE_IDX_W-1:0]         s2_s0_t_idx, s2_s1_t_idx;
+  logic [7:0][TAGE_TAG_W-1:0]         s2_s0_t_tag, s2_s1_t_tag;
+  logic [7:0]                         s2_s0_t_hit, s2_s1_t_hit;
+  logic [7:0][2:0]                    s2_s0_t_ctr, s2_s1_t_ctr;
+  logic [7:0][1:0]                    s2_s0_t_u,   s2_s1_t_u;
 
-  logic [2:0] s2_s0_prov_bank, s2_s1_prov_bank;
+  logic [3:0] s2_s0_prov_bank, s2_s1_prov_bank;
   logic [2:0] s2_s0_prov_ctr,  s2_s1_prov_ctr;
   logic       s2_s0_prov_dir,  s2_s1_prov_dir;
   logic       s2_s0_alt_dir,   s2_s1_alt_dir;
@@ -918,20 +1147,29 @@ module vela_bpu_v2 #(
   assign s2_s1_bim_st  = (bim_q[s2_s1_bim_idx] == 2'b00) || (bim_q[s2_s1_bim_idx] == 2'b11);
 
   always_comb begin
-    // Slot 0 TAGE indices/tags/hits
-    s2_s0_t_idx[0] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, 6);
-    s2_s0_t_idx[1] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, 16);
-    s2_s0_t_idx[2] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, TAGE_L2);
-    s2_s0_t_idx[3] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, 80);
-    s2_s0_t_idx[4] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, 160);
-    s2_s0_t_idx[5] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, 320);
+    logic s2_s0_ua_bit;
+    logic s2_s1_ua_bit;
+    s2_s0_ua_bit = (CFG_TAGE_FIX || CFG_TAGE_BIG) ? use_alt_tbl_q[s2_s0_br_pc[3:0]][3] : use_alt_on_na_q[3];
+    s2_s1_ua_bit = (CFG_TAGE_FIX || CFG_TAGE_BIG) ? use_alt_tbl_q[s2_s1_br_pc[3:0]][3] : use_alt_on_na_q[3];
 
-    s2_s0_t_tag[0] = calc_tage_tag(s2_s0_br_pc[17:0], s2_ghr_s0, 6);
-    s2_s0_t_tag[1] = calc_tage_tag(s2_s0_br_pc[17:0], s2_ghr_s0, 16);
+    // Slot 0 TAGE indices/tags/hits
+    s2_s0_t_idx[0] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, TAGE_L0, 0);
+    s2_s0_t_idx[1] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, TAGE_L1, 1);
+    s2_s0_t_idx[2] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, TAGE_L2, 2);
+    s2_s0_t_idx[3] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, TAGE_L3, 3);
+    s2_s0_t_idx[4] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, TAGE_L4, 4);
+    s2_s0_t_idx[5] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, TAGE_L5, 5);
+    s2_s0_t_idx[6] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, TAGE_L6, 6);
+    s2_s0_t_idx[7] = calc_tage_idx(s2_s0_br_pc[17:0], s2_ghr_s0, s2_in_phr, TAGE_L7, 7);
+
+    s2_s0_t_tag[0] = calc_tage_tag(s2_s0_br_pc[17:0], s2_ghr_s0, TAGE_L0);
+    s2_s0_t_tag[1] = calc_tage_tag(s2_s0_br_pc[17:0], s2_ghr_s0, TAGE_L1);
     s2_s0_t_tag[2] = calc_tage_tag(s2_s0_br_pc[17:0], s2_ghr_s0, TAGE_L2);
-    s2_s0_t_tag[3] = calc_tage_tag(s2_s0_br_pc[17:0], s2_ghr_s0, 80);
-    s2_s0_t_tag[4] = calc_tage_tag(s2_s0_br_pc[17:0], s2_ghr_s0, 160);
-    s2_s0_t_tag[5] = calc_tage_tag(s2_s0_br_pc[17:0], s2_ghr_s0, 320);
+    s2_s0_t_tag[3] = calc_tage_tag(s2_s0_br_pc[17:0], s2_ghr_s0, TAGE_L3);
+    s2_s0_t_tag[4] = calc_tage_tag(s2_s0_br_pc[17:0], s2_ghr_s0, TAGE_L4);
+    s2_s0_t_tag[5] = calc_tage_tag(s2_s0_br_pc[17:0], s2_ghr_s0, TAGE_L5);
+    s2_s0_t_tag[6] = calc_tage_tag(s2_s0_br_pc[17:0], s2_ghr_s0, TAGE_L6);
+    s2_s0_t_tag[7] = calc_tage_tag(s2_s0_br_pc[17:0], s2_ghr_s0, TAGE_L7);
 
     s2_s0_t_hit[0] = tage_valid_q[0][s2_s0_t_idx[0]] && (tage_t0_q[s2_s0_t_idx[0]].tag == s2_s0_t_tag[0]);
     s2_s0_t_hit[1] = tage_valid_q[1][s2_s0_t_idx[1]] && (tage_t1_q[s2_s0_t_idx[1]].tag == s2_s0_t_tag[1]);
@@ -939,6 +1177,8 @@ module vela_bpu_v2 #(
     s2_s0_t_hit[3] = CFG_LONG_TAGE && tage_valid_q[3][s2_s0_t_idx[3]] && (tage_t3_q[s2_s0_t_idx[3]].tag == s2_s0_t_tag[3]);
     s2_s0_t_hit[4] = CFG_LONG_TAGE && tage_valid_q[4][s2_s0_t_idx[4]] && (tage_t4_q[s2_s0_t_idx[4]].tag == s2_s0_t_tag[4]);
     s2_s0_t_hit[5] = CFG_LONG_TAGE && tage_valid_q[5][s2_s0_t_idx[5]] && (tage_t5_q[s2_s0_t_idx[5]].tag == s2_s0_t_tag[5]);
+    s2_s0_t_hit[6] = CFG_TAGE_BIG && CFG_LONG_TAGE && tage_valid_q[6][s2_s0_t_idx[6]] && (tage_t6_q[s2_s0_t_idx[6][TAGE_EXT_W-1:0]].tag == s2_s0_t_tag[6]);
+    s2_s0_t_hit[7] = CFG_TAGE_BIG && CFG_LONG_TAGE && tage_valid_q[7][s2_s0_t_idx[7]] && (tage_t7_q[s2_s0_t_idx[7][TAGE_EXT_W-1:0]].tag == s2_s0_t_tag[7]);
 
     s2_s0_t_ctr[0] = tage_t0_q[s2_s0_t_idx[0]].ctr; s2_s0_t_u[0] = tage_t0_q[s2_s0_t_idx[0]].u;
     s2_s0_t_ctr[1] = tage_t1_q[s2_s0_t_idx[1]].ctr; s2_s0_t_u[1] = tage_t1_q[s2_s0_t_idx[1]].u;
@@ -946,8 +1186,12 @@ module vela_bpu_v2 #(
     s2_s0_t_ctr[3] = tage_t3_q[s2_s0_t_idx[3]].ctr; s2_s0_t_u[3] = tage_t3_q[s2_s0_t_idx[3]].u;
     s2_s0_t_ctr[4] = tage_t4_q[s2_s0_t_idx[4]].ctr; s2_s0_t_u[4] = tage_t4_q[s2_s0_t_idx[4]].u;
     s2_s0_t_ctr[5] = tage_t5_q[s2_s0_t_idx[5]].ctr; s2_s0_t_u[5] = tage_t5_q[s2_s0_t_idx[5]].u;
+    s2_s0_t_ctr[6] = tage_t6_q[s2_s0_t_idx[6][TAGE_EXT_W-1:0]].ctr;
+    s2_s0_t_u[6]   = tage_t6_q[s2_s0_t_idx[6][TAGE_EXT_W-1:0]].u;
+    s2_s0_t_ctr[7] = tage_t7_q[s2_s0_t_idx[7][TAGE_EXT_W-1:0]].ctr;
+    s2_s0_t_u[7]   = tage_t7_q[s2_s0_t_idx[7][TAGE_EXT_W-1:0]].u;
 
-    s2_s0_prov_bank = 3'd0;
+    s2_s0_prov_bank = 4'd0;
     s2_s0_prov_ctr  = 3'd0;
     s2_s0_prov_dir  = s2_s0_bim_dir;
     s2_s0_alt_dir   = s2_s0_bim_dir;
@@ -955,31 +1199,35 @@ module vela_bpu_v2 #(
     for (int t = 0; t < TAGE_NT; t++) begin
       if (s2_s0_t_hit[t]) begin
         s2_s0_alt_dir   = s2_s0_prov_dir;
-        s2_s0_prov_bank = t[2:0] + 3'd1;
+        s2_s0_prov_bank = t[3:0] + 4'd1;
         s2_s0_prov_ctr  = s2_s0_t_ctr[t];
         s2_s0_prov_dir  = s2_s0_t_ctr[t][2];
         s2_s0_prov_weak = (s2_s0_t_u[t] == 2'd0) &&
                           ((s2_s0_t_ctr[t] == 3'd3) || (s2_s0_t_ctr[t] == 3'd4));
       end
     end
-    s2_s0_tage_dir = (s2_s0_prov_weak && use_alt_on_na_q[3]) ? s2_s0_alt_dir : s2_s0_prov_dir;
+    s2_s0_tage_dir = (s2_s0_prov_weak && s2_s0_ua_bit) ? s2_s0_alt_dir : s2_s0_prov_dir;
     s2_s0_tage_bkt = calc_tage_bkt(s2_s0_prov_bank, s2_s0_prov_ctr, s2_s0_bim_st,
-                                   s2_s0_prov_weak && use_alt_on_na_q[3]);
+                                   s2_s0_prov_weak && s2_s0_ua_bit);
 
     // Slot 1 TAGE indices/tags/hits
-    s2_s1_t_idx[0] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, 6);
-    s2_s1_t_idx[1] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, 16);
-    s2_s1_t_idx[2] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, TAGE_L2);
-    s2_s1_t_idx[3] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, 80);
-    s2_s1_t_idx[4] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, 160);
-    s2_s1_t_idx[5] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, 320);
+    s2_s1_t_idx[0] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, TAGE_L0, 0);
+    s2_s1_t_idx[1] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, TAGE_L1, 1);
+    s2_s1_t_idx[2] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, TAGE_L2, 2);
+    s2_s1_t_idx[3] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, TAGE_L3, 3);
+    s2_s1_t_idx[4] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, TAGE_L4, 4);
+    s2_s1_t_idx[5] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, TAGE_L5, 5);
+    s2_s1_t_idx[6] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, TAGE_L6, 6);
+    s2_s1_t_idx[7] = calc_tage_idx(s2_s1_br_pc[17:0], s2_ghr_s1, s2_in_phr, TAGE_L7, 7);
 
-    s2_s1_t_tag[0] = calc_tage_tag(s2_s1_br_pc[17:0], s2_ghr_s1, 6);
-    s2_s1_t_tag[1] = calc_tage_tag(s2_s1_br_pc[17:0], s2_ghr_s1, 16);
+    s2_s1_t_tag[0] = calc_tage_tag(s2_s1_br_pc[17:0], s2_ghr_s1, TAGE_L0);
+    s2_s1_t_tag[1] = calc_tage_tag(s2_s1_br_pc[17:0], s2_ghr_s1, TAGE_L1);
     s2_s1_t_tag[2] = calc_tage_tag(s2_s1_br_pc[17:0], s2_ghr_s1, TAGE_L2);
-    s2_s1_t_tag[3] = calc_tage_tag(s2_s1_br_pc[17:0], s2_ghr_s1, 80);
-    s2_s1_t_tag[4] = calc_tage_tag(s2_s1_br_pc[17:0], s2_ghr_s1, 160);
-    s2_s1_t_tag[5] = calc_tage_tag(s2_s1_br_pc[17:0], s2_ghr_s1, 320);
+    s2_s1_t_tag[3] = calc_tage_tag(s2_s1_br_pc[17:0], s2_ghr_s1, TAGE_L3);
+    s2_s1_t_tag[4] = calc_tage_tag(s2_s1_br_pc[17:0], s2_ghr_s1, TAGE_L4);
+    s2_s1_t_tag[5] = calc_tage_tag(s2_s1_br_pc[17:0], s2_ghr_s1, TAGE_L5);
+    s2_s1_t_tag[6] = calc_tage_tag(s2_s1_br_pc[17:0], s2_ghr_s1, TAGE_L6);
+    s2_s1_t_tag[7] = calc_tage_tag(s2_s1_br_pc[17:0], s2_ghr_s1, TAGE_L7);
 
     s2_s1_t_hit[0] = tage_valid_q[0][s2_s1_t_idx[0]] && (tage_t0_q[s2_s1_t_idx[0]].tag == s2_s1_t_tag[0]);
     s2_s1_t_hit[1] = tage_valid_q[1][s2_s1_t_idx[1]] && (tage_t1_q[s2_s1_t_idx[1]].tag == s2_s1_t_tag[1]);
@@ -987,6 +1235,8 @@ module vela_bpu_v2 #(
     s2_s1_t_hit[3] = CFG_LONG_TAGE && tage_valid_q[3][s2_s1_t_idx[3]] && (tage_t3_q[s2_s1_t_idx[3]].tag == s2_s1_t_tag[3]);
     s2_s1_t_hit[4] = CFG_LONG_TAGE && tage_valid_q[4][s2_s1_t_idx[4]] && (tage_t4_q[s2_s1_t_idx[4]].tag == s2_s1_t_tag[4]);
     s2_s1_t_hit[5] = CFG_LONG_TAGE && tage_valid_q[5][s2_s1_t_idx[5]] && (tage_t5_q[s2_s1_t_idx[5]].tag == s2_s1_t_tag[5]);
+    s2_s1_t_hit[6] = CFG_TAGE_BIG && CFG_LONG_TAGE && tage_valid_q[6][s2_s1_t_idx[6]] && (tage_t6_q[s2_s1_t_idx[6][TAGE_EXT_W-1:0]].tag == s2_s1_t_tag[6]);
+    s2_s1_t_hit[7] = CFG_TAGE_BIG && CFG_LONG_TAGE && tage_valid_q[7][s2_s1_t_idx[7]] && (tage_t7_q[s2_s1_t_idx[7][TAGE_EXT_W-1:0]].tag == s2_s1_t_tag[7]);
 
     s2_s1_t_ctr[0] = tage_t0_q[s2_s1_t_idx[0]].ctr; s2_s1_t_u[0] = tage_t0_q[s2_s1_t_idx[0]].u;
     s2_s1_t_ctr[1] = tage_t1_q[s2_s1_t_idx[1]].ctr; s2_s1_t_u[1] = tage_t1_q[s2_s1_t_idx[1]].u;
@@ -994,8 +1244,12 @@ module vela_bpu_v2 #(
     s2_s1_t_ctr[3] = tage_t3_q[s2_s1_t_idx[3]].ctr; s2_s1_t_u[3] = tage_t3_q[s2_s1_t_idx[3]].u;
     s2_s1_t_ctr[4] = tage_t4_q[s2_s1_t_idx[4]].ctr; s2_s1_t_u[4] = tage_t4_q[s2_s1_t_idx[4]].u;
     s2_s1_t_ctr[5] = tage_t5_q[s2_s1_t_idx[5]].ctr; s2_s1_t_u[5] = tage_t5_q[s2_s1_t_idx[5]].u;
+    s2_s1_t_ctr[6] = tage_t6_q[s2_s1_t_idx[6][TAGE_EXT_W-1:0]].ctr;
+    s2_s1_t_u[6]   = tage_t6_q[s2_s1_t_idx[6][TAGE_EXT_W-1:0]].u;
+    s2_s1_t_ctr[7] = tage_t7_q[s2_s1_t_idx[7][TAGE_EXT_W-1:0]].ctr;
+    s2_s1_t_u[7]   = tage_t7_q[s2_s1_t_idx[7][TAGE_EXT_W-1:0]].u;
 
-    s2_s1_prov_bank = 3'd0;
+    s2_s1_prov_bank = 4'd0;
     s2_s1_prov_ctr  = 3'd0;
     s2_s1_prov_dir  = s2_s1_bim_dir;
     s2_s1_alt_dir   = s2_s1_bim_dir;
@@ -1003,16 +1257,16 @@ module vela_bpu_v2 #(
     for (int t = 0; t < TAGE_NT; t++) begin
       if (s2_s1_t_hit[t]) begin
         s2_s1_alt_dir   = s2_s1_prov_dir;
-        s2_s1_prov_bank = t[2:0] + 3'd1;
+        s2_s1_prov_bank = t[3:0] + 4'd1;
         s2_s1_prov_ctr  = s2_s1_t_ctr[t];
         s2_s1_prov_dir  = s2_s1_t_ctr[t][2];
         s2_s1_prov_weak = (s2_s1_t_u[t] == 2'd0) &&
                           ((s2_s1_t_ctr[t] == 3'd3) || (s2_s1_t_ctr[t] == 3'd4));
       end
     end
-    s2_s1_tage_dir = (s2_s1_prov_weak && use_alt_on_na_q[3]) ? s2_s1_alt_dir : s2_s1_prov_dir;
+    s2_s1_tage_dir = (s2_s1_prov_weak && s2_s1_ua_bit) ? s2_s1_alt_dir : s2_s1_prov_dir;
     s2_s1_tage_bkt = calc_tage_bkt(s2_s1_prov_bank, s2_s1_prov_ctr, s2_s1_bim_st,
-                                   s2_s1_prov_weak && use_alt_on_na_q[3]);
+                                   s2_s1_prov_weak && s2_s1_ua_bit);
   end
 
   // 32-Entry Loop Predictor Lookup (Parallel s0 & s1)
@@ -1052,6 +1306,8 @@ module vela_bpu_v2 #(
   logic [VELA_RAS_W-1:0]   s2_ras_tos_next;
   logic                  s2_ras_do_push;
   logic [VELA_PC_HW_W-1:0] s2_ras_push_val;
+  logic                  s2_flow_ovrd;
+  logic                  s2_ghr_only_fix;
   logic                  s2_ovrd;
 
   always_comb begin
@@ -1145,15 +1401,18 @@ module vela_bpu_v2 #(
       end
     end
 
-    s2_ovrd = CFG_OVER_PIPE && s2_valid_q && (
-                (s2_next_pc      != s2_reg_q.s1_next_pc)     ||
-                (s2_taken_any    != s2_reg_q.s1_taken_any)   ||
-                (s2_taken_slot   != s2_reg_q.s1_taken_slot)  ||
-                (s2_ghr_sh_cnt   != s2_reg_q.s1_ghr_sh_cnt)  ||
-                (s2_ghr_sh_bits  != s2_reg_q.s1_ghr_sh_bits) ||
-                (s2_taken_any    && (s2_phr_bit != s2_reg_q.s1_phr_bit)) ||
-                (s2_ras_tos_next != s2_reg_q.s1_ras_tos_next)
-              );
+    s2_flow_ovrd = CFG_OVER_PIPE && s2_valid_q && (
+                     (s2_next_pc      != s2_reg_q.s1_next_pc)     ||
+                     (s2_taken_any    != s2_reg_q.s1_taken_any)   ||
+                     (s2_taken_slot   != s2_reg_q.s1_taken_slot)  ||
+                     (s2_taken_any    && (s2_phr_bit != s2_reg_q.s1_phr_bit)) ||
+                     (s2_ras_tos_next != s2_reg_q.s1_ras_tos_next)
+                   );
+    s2_ghr_only_fix = CFG_OVER_PIPE && s2_valid_q && !s2_flow_ovrd && (
+                        (s2_ghr_sh_cnt  != s2_reg_q.s1_ghr_sh_cnt) ||
+                        (s2_ghr_sh_bits != s2_reg_q.s1_ghr_sh_bits)
+                      );
+    s2_ovrd = CFG_SILENT_GHR ? s2_flow_ovrd : (s2_flow_ovrd || s2_ghr_only_fix);
   end
 
   // Pack S2 outputs into s3_pipe_t for either registering (CFG_OVER_PIPE=1) or bypass (CFG_OVER_PIPE=0)
@@ -1228,7 +1487,8 @@ module vela_bpu_v2 #(
     s1_pred_c.ras_tos              = ras_tos_q;
     s1_pred_c.ras_top_val          = s1_ras_top_val;
     s1_pred_c.meta                 = {VELA_BPU_META_W{1'b0}};
-    s1_pred_c.meta[4:0]            = ftq_alloc_idx_i;
+    s1_pred_c.meta[4:0]            = ftq_alloc_idx_i[4:0];
+    s1_pred_c.meta[122]            = ftq_alloc_idx_i[5];
     s1_pred_c.meta[9:5]            = ras_tos_q;
 
     // S2 override prediction packet (patches FTQ[s2_reg_q.ftq_idx] on s2_ovrd)
@@ -1257,7 +1517,8 @@ module vela_bpu_v2 #(
     s2_pred_c.ras_tos              = s2_in_ras_tos;
     s2_pred_c.ras_top_val          = s2_in_ras_top_val;
     s2_pred_c.meta                 = {VELA_BPU_META_W{1'b0}};
-    s2_pred_c.meta[4:0]            = s2_out_pkt.ftq_idx;
+    s2_pred_c.meta[4:0]            = s2_out_pkt.ftq_idx[4:0];
+    s2_pred_c.meta[122]            = s2_out_pkt.ftq_idx[5];
     s2_pred_c.meta[9:5]            = s2_in_ras_tos;
   end
 
@@ -1430,6 +1691,9 @@ module vela_bpu_v2 #(
       s3_s0_dir = 1'b0;
     end else if (!CFG_MP_PERC && !CFG_RUNLTS) begin
       s3_s0_dir = s3_in.s0_tage_dir;
+    end else if (CFG_SC_GATE && !s3_s0_wrf_act && (s3_in.s0_tage_bkt >= 3'd4) &&
+                 (s3_s0_abs_sum < {3'd0, theta_q})) begin
+      s3_s0_dir = s3_in.s0_tage_dir;
     end else begin
       s3_s0_dir = (acc0 >= 11'sd0);
     end
@@ -1489,36 +1753,53 @@ module vela_bpu_v2 #(
       s3_s1_dir = 1'b0;
     end else if (!CFG_MP_PERC && !CFG_RUNLTS) begin
       s3_s1_dir = s3_in.s1_tage_dir;
+    end else if (CFG_SC_GATE && !s3_s1_wrf_act && (s3_in.s1_tage_bkt >= 3'd4) &&
+                 (s3_s1_abs_sum < {3'd0, theta_q})) begin
+      s3_s1_dir = s3_in.s1_tage_dir;
     end else begin
       s3_s1_dir = (acc1 >= 11'sd0);
     end
   end
 
-  // 4-Table Geometric ITTAGE Lookup in S3 (L = {0, 4, 12, 28})
-  logic [ITT_NT-1:0][ITT_IDX_W-1:0]  s3_s0_it_idx, s3_s1_it_idx;
-  logic [ITT_NT-1:0][ITT_TAG_W-1:0]  s3_s0_it_tag, s3_s1_it_tag;
-  logic [ITT_NT-1:0]                 s3_s0_it_hit, s3_s1_it_hit;
+  // 4/6-Table Geometric ITTAGE Lookup in S3 (L = {0, 4, 12, 28[, 64, 128]})
+  logic [5:0][ITT_IDX_W-1:0]         s3_s0_it_idx, s3_s1_it_idx;
+  logic [5:0][ITT_TAG_W-1:0]         s3_s0_it_tag, s3_s1_it_tag;
+  logic [5:0]                        s3_s0_it_hit, s3_s1_it_hit;
   logic [2:0]                        s3_s0_itt_prov, s3_s1_itt_prov;
   logic [1:0]                        s3_s0_itt_u,    s3_s1_itt_u;
   logic [VELA_PC_HW_W-1:0]             s3_s0_itt_tgt,  s3_s1_itt_tgt;
 
   always_comb begin
-    s3_s0_it_idx[0] = calc_itt_idx(s3_s0_br_pc[11:0], s3_ghr_s0, s3_in.entry_phr, 0);
-    s3_s0_it_idx[1] = calc_itt_idx(s3_s0_br_pc[11:0], s3_ghr_s0, s3_in.entry_phr, 4);
-    s3_s0_it_idx[2] = calc_itt_idx(s3_s0_br_pc[11:0], s3_ghr_s0, s3_in.entry_phr, 12);
-    s3_s0_it_idx[3] = calc_itt_idx(s3_s0_br_pc[11:0], s3_ghr_s0, s3_in.entry_phr, 28);
+    s3_s0_it_idx[0] = calc_itt_idx(s3_s0_br_pc[15:0], s3_ghr_s0, s3_in.entry_phr, 0);
+    s3_s0_it_idx[1] = calc_itt_idx(s3_s0_br_pc[15:0], s3_ghr_s0, s3_in.entry_phr, 4);
+    s3_s0_it_idx[2] = calc_itt_idx(s3_s0_br_pc[15:0], s3_ghr_s0, s3_in.entry_phr, 12);
+    s3_s0_it_idx[3] = calc_itt_idx(s3_s0_br_pc[15:0], s3_ghr_s0, s3_in.entry_phr, 28);
+    s3_s0_it_idx[4] = calc_itt_idx(s3_s0_br_pc[15:0], s3_ghr_s0, s3_in.entry_phr, 64);
+    s3_s0_it_idx[5] = calc_itt_idx(s3_s0_br_pc[15:0], s3_ghr_s0, s3_in.entry_phr, 128);
 
     s3_s0_it_tag[0] = calc_itt_tag(s3_s0_br_pc[17:0], s3_ghr_s0, s3_in.entry_phr, 0);
     s3_s0_it_tag[1] = calc_itt_tag(s3_s0_br_pc[17:0], s3_ghr_s0, s3_in.entry_phr, 4);
     s3_s0_it_tag[2] = calc_itt_tag(s3_s0_br_pc[17:0], s3_ghr_s0, s3_in.entry_phr, 12);
     s3_s0_it_tag[3] = calc_itt_tag(s3_s0_br_pc[17:0], s3_ghr_s0, s3_in.entry_phr, 28);
+    s3_s0_it_tag[4] = calc_itt_tag(s3_s0_br_pc[17:0], s3_ghr_s0, s3_in.entry_phr, 64);
+    s3_s0_it_tag[5] = calc_itt_tag(s3_s0_br_pc[17:0], s3_ghr_s0, s3_in.entry_phr, 128);
 
     s3_s0_it_hit[0] = CFG_ITTAGE && itt_valid_q[0][s3_s0_it_idx[0]] && (itt_t0_q[s3_s0_it_idx[0]].tag == s3_s0_it_tag[0]);
     s3_s0_it_hit[1] = CFG_ITTAGE && itt_valid_q[1][s3_s0_it_idx[1]] && (itt_t1_q[s3_s0_it_idx[1]].tag == s3_s0_it_tag[1]);
     s3_s0_it_hit[2] = CFG_ITTAGE && itt_valid_q[2][s3_s0_it_idx[2]] && (itt_t2_q[s3_s0_it_idx[2]].tag == s3_s0_it_tag[2]);
     s3_s0_it_hit[3] = CFG_ITTAGE && itt_valid_q[3][s3_s0_it_idx[3]] && (itt_t3_q[s3_s0_it_idx[3]].tag == s3_s0_it_tag[3]);
+    s3_s0_it_hit[4] = CFG_ITTAGE && CFG_ITTAGE_BIG && itt_valid_q[4][s3_s0_it_idx[4]] && (itt_t4_q[s3_s0_it_idx[4][ITT_EXT_W-1:0]].tag == s3_s0_it_tag[4]);
+    s3_s0_it_hit[5] = CFG_ITTAGE && CFG_ITTAGE_BIG && itt_valid_q[5][s3_s0_it_idx[5]] && (itt_t5_q[s3_s0_it_idx[5][ITT_EXT_W-1:0]].tag == s3_s0_it_tag[5]);
 
-    if (s3_s0_it_hit[3]) begin
+    if (s3_s0_it_hit[5]) begin
+      s3_s0_itt_prov = 3'd6;
+      s3_s0_itt_tgt  = itt_t5_q[s3_s0_it_idx[5][ITT_EXT_W-1:0]].tgt;
+      s3_s0_itt_u    = itt_t5_q[s3_s0_it_idx[5][ITT_EXT_W-1:0]].u;
+    end else if (s3_s0_it_hit[4]) begin
+      s3_s0_itt_prov = 3'd5;
+      s3_s0_itt_tgt  = itt_t4_q[s3_s0_it_idx[4][ITT_EXT_W-1:0]].tgt;
+      s3_s0_itt_u    = itt_t4_q[s3_s0_it_idx[4][ITT_EXT_W-1:0]].u;
+    end else if (s3_s0_it_hit[3]) begin
       s3_s0_itt_prov = 3'd4; s3_s0_itt_tgt = itt_t3_q[s3_s0_it_idx[3]].tgt; s3_s0_itt_u = itt_t3_q[s3_s0_it_idx[3]].u;
     end else if (s3_s0_it_hit[2]) begin
       s3_s0_itt_prov = 3'd3; s3_s0_itt_tgt = itt_t2_q[s3_s0_it_idx[2]].tgt; s3_s0_itt_u = itt_t2_q[s3_s0_it_idx[2]].u;
@@ -1530,22 +1811,36 @@ module vela_bpu_v2 #(
       s3_s0_itt_prov = 3'd0; s3_s0_itt_tgt = s3_in.s0_tgt;                 s3_s0_itt_u = 2'd0;
     end
 
-    s3_s1_it_idx[0] = calc_itt_idx(s3_s1_br_pc[11:0], s3_ghr_s1, s3_in.entry_phr, 0);
-    s3_s1_it_idx[1] = calc_itt_idx(s3_s1_br_pc[11:0], s3_ghr_s1, s3_in.entry_phr, 4);
-    s3_s1_it_idx[2] = calc_itt_idx(s3_s1_br_pc[11:0], s3_ghr_s1, s3_in.entry_phr, 12);
-    s3_s1_it_idx[3] = calc_itt_idx(s3_s1_br_pc[11:0], s3_ghr_s1, s3_in.entry_phr, 28);
+    s3_s1_it_idx[0] = calc_itt_idx(s3_s1_br_pc[15:0], s3_ghr_s1, s3_in.entry_phr, 0);
+    s3_s1_it_idx[1] = calc_itt_idx(s3_s1_br_pc[15:0], s3_ghr_s1, s3_in.entry_phr, 4);
+    s3_s1_it_idx[2] = calc_itt_idx(s3_s1_br_pc[15:0], s3_ghr_s1, s3_in.entry_phr, 12);
+    s3_s1_it_idx[3] = calc_itt_idx(s3_s1_br_pc[15:0], s3_ghr_s1, s3_in.entry_phr, 28);
+    s3_s1_it_idx[4] = calc_itt_idx(s3_s1_br_pc[15:0], s3_ghr_s1, s3_in.entry_phr, 64);
+    s3_s1_it_idx[5] = calc_itt_idx(s3_s1_br_pc[15:0], s3_ghr_s1, s3_in.entry_phr, 128);
 
     s3_s1_it_tag[0] = calc_itt_tag(s3_s1_br_pc[17:0], s3_ghr_s1, s3_in.entry_phr, 0);
     s3_s1_it_tag[1] = calc_itt_tag(s3_s1_br_pc[17:0], s3_ghr_s1, s3_in.entry_phr, 4);
     s3_s1_it_tag[2] = calc_itt_tag(s3_s1_br_pc[17:0], s3_ghr_s1, s3_in.entry_phr, 12);
     s3_s1_it_tag[3] = calc_itt_tag(s3_s1_br_pc[17:0], s3_ghr_s1, s3_in.entry_phr, 28);
+    s3_s1_it_tag[4] = calc_itt_tag(s3_s1_br_pc[17:0], s3_ghr_s1, s3_in.entry_phr, 64);
+    s3_s1_it_tag[5] = calc_itt_tag(s3_s1_br_pc[17:0], s3_ghr_s1, s3_in.entry_phr, 128);
 
     s3_s1_it_hit[0] = CFG_ITTAGE && itt_valid_q[0][s3_s1_it_idx[0]] && (itt_t0_q[s3_s1_it_idx[0]].tag == s3_s1_it_tag[0]);
     s3_s1_it_hit[1] = CFG_ITTAGE && itt_valid_q[1][s3_s1_it_idx[1]] && (itt_t1_q[s3_s1_it_idx[1]].tag == s3_s1_it_tag[1]);
     s3_s1_it_hit[2] = CFG_ITTAGE && itt_valid_q[2][s3_s1_it_idx[2]] && (itt_t2_q[s3_s1_it_idx[2]].tag == s3_s1_it_tag[2]);
     s3_s1_it_hit[3] = CFG_ITTAGE && itt_valid_q[3][s3_s1_it_idx[3]] && (itt_t3_q[s3_s1_it_idx[3]].tag == s3_s1_it_tag[3]);
+    s3_s1_it_hit[4] = CFG_ITTAGE && CFG_ITTAGE_BIG && itt_valid_q[4][s3_s1_it_idx[4]] && (itt_t4_q[s3_s1_it_idx[4][ITT_EXT_W-1:0]].tag == s3_s1_it_tag[4]);
+    s3_s1_it_hit[5] = CFG_ITTAGE && CFG_ITTAGE_BIG && itt_valid_q[5][s3_s1_it_idx[5]] && (itt_t5_q[s3_s1_it_idx[5][ITT_EXT_W-1:0]].tag == s3_s1_it_tag[5]);
 
-    if (s3_s1_it_hit[3]) begin
+    if (s3_s1_it_hit[5]) begin
+      s3_s1_itt_prov = 3'd6;
+      s3_s1_itt_tgt  = itt_t5_q[s3_s1_it_idx[5][ITT_EXT_W-1:0]].tgt;
+      s3_s1_itt_u    = itt_t5_q[s3_s1_it_idx[5][ITT_EXT_W-1:0]].u;
+    end else if (s3_s1_it_hit[4]) begin
+      s3_s1_itt_prov = 3'd5;
+      s3_s1_itt_tgt  = itt_t4_q[s3_s1_it_idx[4][ITT_EXT_W-1:0]].tgt;
+      s3_s1_itt_u    = itt_t4_q[s3_s1_it_idx[4][ITT_EXT_W-1:0]].u;
+    end else if (s3_s1_it_hit[3]) begin
       s3_s1_itt_prov = 3'd4; s3_s1_itt_tgt = itt_t3_q[s3_s1_it_idx[3]].tgt; s3_s1_itt_u = itt_t3_q[s3_s1_it_idx[3]].u;
     end else if (s3_s1_it_hit[2]) begin
       s3_s1_itt_prov = 3'd3; s3_s1_itt_tgt = itt_t2_q[s3_s1_it_idx[2]].tgt; s3_s1_itt_u = itt_t2_q[s3_s1_it_idx[2]].u;
@@ -1743,7 +2038,7 @@ module vela_bpu_v2 #(
       s3_pred_c.ras_top_val          = s3_in.entry_ras_top_val;
 
       s3_pred_c.meta                 = {VELA_BPU_META_W{1'b0}};
-      s3_pred_c.meta[4:0]            = s3_in.ftq_idx;
+      s3_pred_c.meta[4:0]            = s3_in.ftq_idx[4:0];
       s3_pred_c.meta[9:5]            = s3_in.entry_ras_tos;
       s3_pred_c.meta[10]             = s3_in.s0_elig;
       s3_pred_c.meta[11]             = s3_in.s1_elig;
@@ -1752,7 +2047,7 @@ module vela_bpu_v2 #(
       s3_pred_c.meta[16:14]          = s3_in.s0_off;
       s3_pred_c.meta[19:17]          = s3_in.s1_off;
       // Slot 0 meta
-      s3_pred_c.meta[22:20]          = s3_in.s0_prov_bank;
+      s3_pred_c.meta[22:20]          = s3_in.s0_prov_bank[2:0];
       s3_pred_c.meta[23]             = s3_in.s0_prov_dir;
       s3_pred_c.meta[24]             = s3_in.s0_alt_dir;
       s3_pred_c.meta[25]             = s3_in.s0_prov_weak;
@@ -1765,7 +2060,7 @@ module vela_bpu_v2 #(
       s3_pred_c.meta[37:36]          = s3_s0_wrf_avail;
       s3_pred_c.meta[43:38]          = s3_s0_gslot;
       // Slot 1 meta
-      s3_pred_c.meta[46:44]          = s3_in.s1_prov_bank;
+      s3_pred_c.meta[46:44]          = s3_in.s1_prov_bank[2:0];
       s3_pred_c.meta[47]             = s3_in.s1_prov_dir;
       s3_pred_c.meta[48]             = s3_in.s1_alt_dir;
       s3_pred_c.meta[49]             = s3_in.s1_prov_weak;
@@ -1781,9 +2076,12 @@ module vela_bpu_v2 #(
       s3_pred_c.meta[78:68]          = s3_s0_sum;
       s3_pred_c.meta[89:79]          = s3_s1_sum;
       s3_pred_c.meta[121:90]         = s3_in.entry_ghr[31:0];
-      s3_pred_c.meta[127:122]        = 6'd0;
+      s3_pred_c.meta[122]            = s3_in.ftq_idx[5];
+      s3_pred_c.meta[123]            = s3_in.s0_prov_bank[3];
+      s3_pred_c.meta[124]            = s3_in.s1_prov_bank[3];
+      s3_pred_c.meta[127:125]        = 3'd0;
 
-      // Drive FTQ enqueue port & overriding channels
+      // Drive FTQ enqueue port & overriding channels (FTQ gives phantom_redir strict priority over pred/ovrd/s3_meta)
       if (CFG_OVER_PIPE) begin
         pred_o       = s1_pred_c;
         pred_o.valid = !flush_i && !(br_redir_i.valid && br_redir_i.mispred) && !s3_ovrd && !s2_ovrd;
@@ -1832,7 +2130,7 @@ module vela_bpu_v2 #(
 
   assign r_br_pc        = redir_start_pc_i + {{(VELA_PC_HW_W-VELA_FETCH_OFF_W){1'b0}}, br_redir_i.ftq_offset};
   assign r_abs_off      = CFG_UNALIGNED_FETCH ? br_redir_i.ftq_offset : r_br_pc[2:0];
-  assign r_snap_id      = redir_meta_i[4:0];
+  assign r_snap_id      = {redir_meta_i[122], redir_meta_i[4:0]};
   assign r_snap_ghr     = snap_ghr_q[r_snap_id];
   assign r_snap_phr     = snap_phr_q[r_snap_id];
   assign r_snap_ras_tos = snap_ras_tos_q[r_snap_id];
@@ -1866,7 +2164,7 @@ module vela_bpu_v2 #(
   logic                      t_had_prior_s0_br;
   logic [GHR_W-1:0]          t_eff_ghr;
 
-  logic [2:0]                t_prov_bank;
+  logic [3:0]                t_prov_bank;
   logic                      t_prov_dir, t_alt_dir, t_prov_weak, t_tage_dir;
   logic [2:0]                t_tage_bkt;
   logic                      t_loop_ov;
@@ -1883,9 +2181,13 @@ module vela_bpu_v2 #(
   logic [WRF_IDX_W-1:0]           t_wseq_idx, t_wabi_idx;
 
   // uFTB & Main FTB training lookup
+  logic [UFTB_SA_SET_W-1:0]  t_uftb_set;
+  logic [UFTB_SA_TAG_W-1:0]  t_uftb_tag;
   logic                      t_uftb_hit;
   logic [UFTB_IDX_W-1:0]     t_uftb_hit_idx;
   logic [UFTB_IDX_W-1:0]     t_uftb_wr_idx;
+  logic [1:0]                t_uftb_sa_hit_way;
+  logic [1:0]                t_uftb_sa_wr_way;
   logic [BTB_SET_W-1:0]      t_btb_set;
   logic [BTB_TAG_W-1:0]      t_btb_tag;
   logic                      t_btb_hit;
@@ -1895,10 +2197,10 @@ module vela_bpu_v2 #(
 
   // TAGE training indices, tags & allocation
   logic [BIM_IDX_W-1:0]               t_bim_idx;
-  logic [TAGE_NT-1:0][TAGE_IDX_W-1:0] t_t_idx;
-  logic [TAGE_NT-1:0][TAGE_TAG_W-1:0] t_t_tag;
+  logic [7:0][TAGE_IDX_W-1:0]         t_t_idx;
+  logic [7:0][TAGE_TAG_W-1:0]         t_t_tag;
   logic                               t_tage_need_alloc;
-  logic [2:0]                         t_tage_alloc_bank; // 0=none, 1..6=T0..T5
+  logic [3:0]                         t_tage_alloc_bank; // 0=none, 1..8=T0..T7
   logic                               t_tage_dec_u_all;
 
   // Loop & ITTAGE training decode
@@ -1907,9 +2209,9 @@ module vela_bpu_v2 #(
   logic                               t_loop_hit;
   logic                               t_loop_bwd;
 
-  logic [ITT_NT-1:0][ITT_IDX_W-1:0]   t_it_idx;
-  logic [ITT_NT-1:0][ITT_TAG_W-1:0]   t_it_tag;
-  logic [2:0]                         t_it_alloc_bank; // 0=none, 1..4=IT0..IT3
+  logic [5:0][ITT_IDX_W-1:0]          t_it_idx;
+  logic [5:0][ITT_TAG_W-1:0]          t_it_tag;
+  logic [2:0]                         t_it_alloc_bank; // 0=none, 1..6=IT0..IT5
   logic                               t_it_dec_u_all;
 
   assign t_en           = train_i.valid && train_i.slot_valid[0];
@@ -1922,7 +2224,7 @@ module vela_bpu_v2 #(
   assign t_is_br        = (t_cfi_type == CFI_BR);
   assign t_is_ind       = (t_cfi_type == CFI_IND) || (t_cfi_type == CFI_ICALL);
 
-  assign t_snap_id      = train_i.meta[4:0];
+  assign t_snap_id      = {train_i.meta[122], train_i.meta[4:0]};
   assign t_snap_ghr     = snap_ghr_q[t_snap_id];
   assign t_snap_phr     = snap_phr_q[t_snap_id];
   assign t_snap_ras_tos = snap_ras_tos_q[t_snap_id];
@@ -1941,7 +2243,7 @@ module vela_bpu_v2 #(
 
   always_comb begin
     if (t_is_s1) begin
-      t_prov_bank = train_i.meta[46:44];
+      t_prov_bank = {train_i.meta[124], train_i.meta[46:44]};
       t_prov_dir  = train_i.meta[47];
       t_alt_dir   = train_i.meta[48];
       t_prov_weak = train_i.meta[49];
@@ -1958,7 +2260,7 @@ module vela_bpu_v2 #(
       t_wseq_idx  = snap_s1_wseq_q[t_snap_id];
       t_wabi_idx  = snap_s1_wabi_q[t_snap_id];
     end else if (t_is_s0) begin
-      t_prov_bank = train_i.meta[22:20];
+      t_prov_bank = {train_i.meta[123], train_i.meta[22:20]};
       t_prov_dir  = train_i.meta[23];
       t_alt_dir   = train_i.meta[24];
       t_prov_weak = train_i.meta[25];
@@ -1975,7 +2277,7 @@ module vela_bpu_v2 #(
       t_wseq_idx  = snap_s0_wseq_q[t_snap_id];
       t_wabi_idx  = snap_s0_wabi_q[t_snap_id];
     end else begin
-      t_prov_bank = 3'd0;
+      t_prov_bank = 4'd0;
       t_prov_dir  = 1'b0;
       t_alt_dir   = 1'b0;
       t_prov_weak = 1'b0;
@@ -2000,19 +2302,36 @@ module vela_bpu_v2 #(
   end
 
   // uFTB & Main FTB training lookups
-  assign t_btb_set = calc_btb_set(CFG_UNALIGNED_FETCH ? train_i.start_pc : t_br_pc);
-  assign t_btb_tag = calc_btb_tag(CFG_UNALIGNED_FETCH ? train_i.start_pc : t_br_pc);
+  assign t_uftb_set = calc_uftb_set(CFG_UNALIGNED_FETCH ? train_i.start_pc : t_br_pc);
+  assign t_uftb_tag = calc_uftb_tag(CFG_UNALIGNED_FETCH ? train_i.start_pc : t_br_pc);
+  assign t_btb_set  = calc_btb_set(CFG_UNALIGNED_FETCH ? train_i.start_pc : t_br_pc);
+  assign t_btb_tag  = calc_btb_tag(CFG_UNALIGNED_FETCH ? train_i.start_pc : t_br_pc);
 
   always_comb begin
-    t_uftb_hit     = 1'b0;
-    t_uftb_hit_idx = {UFTB_IDX_W{1'b0}};
-    for (int i = 0; i < UFTB_ENTRIES; i++) begin
-      if (uftb_valid_q[i] && (uftb_data_q[i].blk_tag == t_blk_tag)) begin
-        t_uftb_hit     = 1'b1;
-        t_uftb_hit_idx = i[UFTB_IDX_W-1:0];
+    t_uftb_hit        = 1'b0;
+    t_uftb_hit_idx    = {UFTB_IDX_W{1'b0}};
+    t_uftb_sa_hit_way = 2'd0;
+    if (CFG_UFTB_SA) begin
+      for (int w = 0; w < UFTB_SA_WAYS; w++) begin
+        if (uftb_sa_valid_q[t_uftb_set][w] && (uftb_sa_data_q[t_uftb_set][w].tag == t_uftb_tag)) begin
+          t_uftb_hit        = 1'b1;
+          t_uftb_sa_hit_way = w[1:0];
+          t_uftb_hit_idx    = w[UFTB_IDX_W-1:0];
+        end
       end
+      t_uftb_sa_wr_way = t_uftb_hit ? t_uftb_sa_hit_way
+                                    : plru4_victim(uftb_sa_valid_q[t_uftb_set], uftb_sa_plru_q[t_uftb_set]);
+      t_uftb_wr_idx    = {UFTB_IDX_W{1'b0}};
+    end else begin
+      for (int i = 0; i < UFTB_ENTRIES; i++) begin
+        if (uftb_valid_q[i] && (uftb_data_q[i].blk_tag == t_blk_tag)) begin
+          t_uftb_hit     = 1'b1;
+          t_uftb_hit_idx = i[UFTB_IDX_W-1:0];
+        end
+      end
+      t_uftb_wr_idx    = t_uftb_hit ? t_uftb_hit_idx : plru_uftb_victim(uftb_valid_q, uftb_plru_q);
+      t_uftb_sa_wr_way = 2'd0;
     end
-    t_uftb_wr_idx = t_uftb_hit ? t_uftb_hit_idx : plru_uftb_victim(uftb_valid_q, uftb_plru_q);
 
     t_btb_hit     = 1'b0;
     t_btb_hit_way = 2'd0;
@@ -2032,58 +2351,64 @@ module vela_bpu_v2 #(
   assign t_heavy_mis = CFG_VAL_AWARE && train_heavy_mispred_i && t_mispred;
 
   always_comb begin
-    logic [TAGE_NT-1:0] t_free;
-    logic [2:0]         max_bank;
-    logic [2:0]         start_t;
-    logic [2:0]         beg_t;
+    logic [7:0]         t_free;
+    logic [3:0]         max_bank;
+    logic [3:0]         start_t;
+    logic [3:0]         beg_t;
     logic               skip1;
     logic               found_a;
 
-    t_t_idx[0] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, 6);
-    t_t_idx[1] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, 16);
-    t_t_idx[2] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, TAGE_L2);
-    t_t_idx[3] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, 80);
-    t_t_idx[4] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, 160);
-    t_t_idx[5] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, 320);
+    t_t_idx[0] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, TAGE_L0, 0);
+    t_t_idx[1] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, TAGE_L1, 1);
+    t_t_idx[2] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, TAGE_L2, 2);
+    t_t_idx[3] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, TAGE_L3, 3);
+    t_t_idx[4] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, TAGE_L4, 4);
+    t_t_idx[5] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, TAGE_L5, 5);
+    t_t_idx[6] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, TAGE_L6, 6);
+    t_t_idx[7] = calc_tage_idx(t_br_pc[17:0], t_eff_ghr, t_snap_phr, TAGE_L7, 7);
 
-    t_t_tag[0] = calc_tage_tag(t_br_pc[17:0], t_eff_ghr, 6);
-    t_t_tag[1] = calc_tage_tag(t_br_pc[17:0], t_eff_ghr, 16);
+    t_t_tag[0] = calc_tage_tag(t_br_pc[17:0], t_eff_ghr, TAGE_L0);
+    t_t_tag[1] = calc_tage_tag(t_br_pc[17:0], t_eff_ghr, TAGE_L1);
     t_t_tag[2] = calc_tage_tag(t_br_pc[17:0], t_eff_ghr, TAGE_L2);
-    t_t_tag[3] = calc_tage_tag(t_br_pc[17:0], t_eff_ghr, 80);
-    t_t_tag[4] = calc_tage_tag(t_br_pc[17:0], t_eff_ghr, 160);
-    t_t_tag[5] = calc_tage_tag(t_br_pc[17:0], t_eff_ghr, 320);
+    t_t_tag[3] = calc_tage_tag(t_br_pc[17:0], t_eff_ghr, TAGE_L3);
+    t_t_tag[4] = calc_tage_tag(t_br_pc[17:0], t_eff_ghr, TAGE_L4);
+    t_t_tag[5] = calc_tage_tag(t_br_pc[17:0], t_eff_ghr, TAGE_L5);
+    t_t_tag[6] = calc_tage_tag(t_br_pc[17:0], t_eff_ghr, TAGE_L6);
+    t_t_tag[7] = calc_tage_tag(t_br_pc[17:0], t_eff_ghr, TAGE_L7);
 
-    max_bank = CFG_LONG_TAGE ? 3'd6 : 3'd3;
+    max_bank = CFG_LONG_TAGE ? (CFG_TAGE_BIG ? 4'd8 : 4'd6) : 4'd3;
     t_tage_need_alloc = t_en && t_is_br && (t_tage_dir != t_taken) &&
                         (t_prov_bank < max_bank) && !(t_loop_ov && (t_prov_dir == t_taken));
 
-    t_free[0] = (t_prov_bank < 3'd1) && (!tage_valid_q[0][t_t_idx[0]] || (tage_t0_q[t_t_idx[0]].u == 2'd0));
-    t_free[1] = (t_prov_bank < 3'd2) && (!tage_valid_q[1][t_t_idx[1]] || (tage_t1_q[t_t_idx[1]].u == 2'd0));
-    t_free[2] = (t_prov_bank < 3'd3) && (!tage_valid_q[2][t_t_idx[2]] || (tage_t2_q[t_t_idx[2]].u == 2'd0));
-    t_free[3] = CFG_LONG_TAGE && (t_prov_bank < 3'd4) && (!tage_valid_q[3][t_t_idx[3]] || (tage_t3_q[t_t_idx[3]].u == 2'd0));
-    t_free[4] = CFG_LONG_TAGE && (t_prov_bank < 3'd5) && (!tage_valid_q[4][t_t_idx[4]] || (tage_t4_q[t_t_idx[4]].u == 2'd0));
-    t_free[5] = CFG_LONG_TAGE && (t_prov_bank < 3'd6) && (!tage_valid_q[5][t_t_idx[5]] || (tage_t5_q[t_t_idx[5]].u == 2'd0));
+    t_free[0] = (t_prov_bank < 4'd1) && (!tage_valid_q[0][t_t_idx[0]] || (tage_t0_q[t_t_idx[0]].u == 2'd0));
+    t_free[1] = (t_prov_bank < 4'd2) && (!tage_valid_q[1][t_t_idx[1]] || (tage_t1_q[t_t_idx[1]].u == 2'd0));
+    t_free[2] = (t_prov_bank < 4'd3) && (!tage_valid_q[2][t_t_idx[2]] || (tage_t2_q[t_t_idx[2]].u == 2'd0));
+    t_free[3] = CFG_LONG_TAGE && (t_prov_bank < 4'd4) && (!tage_valid_q[3][t_t_idx[3]] || (tage_t3_q[t_t_idx[3]].u == 2'd0));
+    t_free[4] = CFG_LONG_TAGE && (t_prov_bank < 4'd5) && (!tage_valid_q[4][t_t_idx[4]] || (tage_t4_q[t_t_idx[4]].u == 2'd0));
+    t_free[5] = CFG_LONG_TAGE && (t_prov_bank < 4'd6) && (!tage_valid_q[5][t_t_idx[5]] || (tage_t5_q[t_t_idx[5]].u == 2'd0));
+    t_free[6] = CFG_TAGE_BIG && CFG_LONG_TAGE && (t_prov_bank < 4'd7) && (!tage_valid_q[6][t_t_idx[6]] || (tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].u == 2'd0));
+    t_free[7] = CFG_TAGE_BIG && CFG_LONG_TAGE && (t_prov_bank < 4'd8) && (!tage_valid_q[7][t_t_idx[7]] || (tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].u == 2'd0));
 
-    t_tage_alloc_bank = 3'd0;
+    t_tage_alloc_bank = 4'd0;
     t_tage_dec_u_all  = 1'b0;
-    start_t           = t_prov_bank; // 0..5 -> 0-based table index
+    start_t           = t_prov_bank; // 0..7 -> 0-based table index
     // Value-aware BPU: disable probabilistic skip backoff for high-cost mispredictions
-    skip1             = !t_heavy_mis && (alloc_lfsr_q[1:0] == 2'b00) && ((start_t + 3'd1) < max_bank);
-    beg_t             = start_t + (skip1 ? 3'd1 : 3'd0);
+    skip1             = !t_heavy_mis && (alloc_lfsr_q[1:0] == 2'b00) && ((start_t + 4'd1) < max_bank);
+    beg_t             = start_t + (skip1 ? 4'd1 : 4'd0);
     found_a           = 1'b0;
 
     if (t_tage_need_alloc) begin
       // Pass 1: starting from beg_t (with probabilistic skip)
       for (int k = 0; k < TAGE_NT; k++) begin
-        if (!found_a && (k[2:0] >= beg_t) && (k[2:0] < max_bank) && t_free[k]) begin
-          t_tage_alloc_bank = k[2:0] + 3'd1;
+        if (!found_a && (k[3:0] >= beg_t) && (k[3:0] < max_bank) && t_free[k]) begin
+          t_tage_alloc_bank = k[3:0] + 4'd1;
           found_a           = 1'b1;
         end
       end
       // Pass 2: fallback to start_t if skipped slot was the only free one
       for (int k = 0; k < TAGE_NT; k++) begin
-        if (!found_a && (k[2:0] >= start_t) && (k[2:0] < max_bank) && t_free[k]) begin
-          t_tage_alloc_bank = k[2:0] + 3'd1;
+        if (!found_a && (k[3:0] >= start_t) && (k[3:0] < max_bank) && t_free[k]) begin
+          t_tage_alloc_bank = k[3:0] + 4'd1;
           found_a           = 1'b1;
         end
       end
@@ -2100,26 +2425,34 @@ module vela_bpu_v2 #(
   assign t_loop_bwd = (train_i.actual_target <= t_br_pc);
 
   always_comb begin
-    logic [ITT_NT-1:0] it_free;
-    logic              it_found;
-    logic              it_need_alloc;
+    logic [5:0] it_free;
+    logic       it_found;
+    logic       it_need_alloc;
+    logic [2:0] it_max_bank;
 
-    t_it_idx[0] = calc_itt_idx(t_br_pc[11:0], t_eff_ghr, t_snap_phr, 0);
-    t_it_idx[1] = calc_itt_idx(t_br_pc[11:0], t_eff_ghr, t_snap_phr, 4);
-    t_it_idx[2] = calc_itt_idx(t_br_pc[11:0], t_eff_ghr, t_snap_phr, 12);
-    t_it_idx[3] = calc_itt_idx(t_br_pc[11:0], t_eff_ghr, t_snap_phr, 28);
+    t_it_idx[0] = calc_itt_idx(t_br_pc[15:0], t_eff_ghr, t_snap_phr, 0);
+    t_it_idx[1] = calc_itt_idx(t_br_pc[15:0], t_eff_ghr, t_snap_phr, 4);
+    t_it_idx[2] = calc_itt_idx(t_br_pc[15:0], t_eff_ghr, t_snap_phr, 12);
+    t_it_idx[3] = calc_itt_idx(t_br_pc[15:0], t_eff_ghr, t_snap_phr, 28);
+    t_it_idx[4] = calc_itt_idx(t_br_pc[15:0], t_eff_ghr, t_snap_phr, 64);
+    t_it_idx[5] = calc_itt_idx(t_br_pc[15:0], t_eff_ghr, t_snap_phr, 128);
 
     t_it_tag[0] = calc_itt_tag(t_br_pc[17:0], t_eff_ghr, t_snap_phr, 0);
     t_it_tag[1] = calc_itt_tag(t_br_pc[17:0], t_eff_ghr, t_snap_phr, 4);
     t_it_tag[2] = calc_itt_tag(t_br_pc[17:0], t_eff_ghr, t_snap_phr, 12);
     t_it_tag[3] = calc_itt_tag(t_br_pc[17:0], t_eff_ghr, t_snap_phr, 28);
+    t_it_tag[4] = calc_itt_tag(t_br_pc[17:0], t_eff_ghr, t_snap_phr, 64);
+    t_it_tag[5] = calc_itt_tag(t_br_pc[17:0], t_eff_ghr, t_snap_phr, 128);
 
     it_free[0] = (t_itt_prov < 3'd1) && (!itt_valid_q[0][t_it_idx[0]] || (itt_t0_q[t_it_idx[0]].u == 2'd0));
     it_free[1] = (t_itt_prov < 3'd2) && (!itt_valid_q[1][t_it_idx[1]] || (itt_t1_q[t_it_idx[1]].u == 2'd0));
     it_free[2] = (t_itt_prov < 3'd3) && (!itt_valid_q[2][t_it_idx[2]] || (itt_t2_q[t_it_idx[2]].u == 2'd0));
     it_free[3] = (t_itt_prov < 3'd4) && (!itt_valid_q[3][t_it_idx[3]] || (itt_t3_q[t_it_idx[3]].u == 2'd0));
+    it_free[4] = CFG_ITTAGE_BIG && (t_itt_prov < 3'd5) && (!itt_valid_q[4][t_it_idx[4]] || (itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].u == 2'd0));
+    it_free[5] = CFG_ITTAGE_BIG && (t_itt_prov < 3'd6) && (!itt_valid_q[5][t_it_idx[5]] || (itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].u == 2'd0));
 
-    it_need_alloc   = CFG_ITTAGE && t_en && t_is_ind && ((t_itt_prov == 3'd0) || (t_mispred && (t_itt_prov < 3'd4)));
+    it_max_bank     = CFG_ITTAGE_BIG ? 3'd6 : 3'd4;
+    it_need_alloc   = CFG_ITTAGE && t_en && t_is_ind && ((t_itt_prov == 3'd0) || (t_mispred && (t_itt_prov < it_max_bank)));
     t_it_alloc_bank = 3'd0;
     t_it_dec_u_all  = 1'b0;
     it_found        = 1'b0;
@@ -2159,13 +2492,20 @@ module vela_bpu_v2 #(
 
       uftb_valid_q      <= {UFTB_ENTRIES{1'b0}};
       uftb_plru_q       <= {(UFTB_ENTRIES-1){1'b0}};
+      uftb_sa_valid_q   <= '0;
+      uftb_sa_plru_q    <= '0;
       btb_valid_q       <= '0;
       btb_plru_q        <= '0;
-      for (int i = 0; i < BIM_ENTRIES; i++) begin
-        bim_q[i] <= 2'b01;
+      for (int i = 0; i < (BIM_ENTRIES / 256); i++) begin
+        bim_q[i*256 +: 256] <= {256{2'b01}};
       end
-      tage_valid_q      <= '0;
+      for (int t = 0; t < 8; t++) begin
+        tage_valid_q[t] <= {TAGE_ENTRIES{1'b0}};
+      end
       use_alt_on_na_q   <= 4'd8;
+      for (int i = 0; i < 16; i++) begin
+        use_alt_tbl_q[i] <= 4'd8;
+      end
       alloc_lfsr_q      <= 8'hA5;
       tage_br_cnt_q     <= 8'd0;
       tage_scrub_row_q  <= {TAGE_IDX_W{1'b0}};
@@ -2277,6 +2617,27 @@ module vela_bpu_v2 #(
         end else begin
           ras_tos_q <= base_tos;
         end
+      end else if (ifu_phantom_redir_i.valid) begin
+        // M18 IFU Phantom-Branch Guard: flush S2/S3, redirect PC to fall-through, restore entry GHR/PHR/RAS
+        logic [SNAP_W-1:0] ph_idx;
+        ph_idx     = ifu_phantom_redir_i.ftq_idx;
+        pc_q       <= ifu_phantom_redir_i.fall_pc;
+        s2_valid_q <= 1'b0;
+        s3_valid_q <= 1'b0;
+        snap_ptr_q <= ph_idx + {{(SNAP_W-1){1'b0}}, 1'b1};
+        if (s3_valid_q && (s3_reg_q.ftq_idx == ph_idx)) begin
+          ghr_q     <= s3_reg_q.entry_ghr;
+          phr_q     <= s3_reg_q.entry_phr;
+          ras_tos_q <= s3_reg_q.entry_ras_tos;
+        end else if (s2_valid_q && (s2_reg_q.ftq_idx == ph_idx)) begin
+          ghr_q     <= s2_reg_q.entry_ghr;
+          phr_q     <= s2_reg_q.entry_phr;
+          ras_tos_q <= s2_reg_q.entry_ras_tos;
+        end else begin
+          ghr_q     <= snap_ghr_q[ph_idx];
+          phr_q     <= snap_phr_q[ph_idx];
+          ras_tos_q <= snap_ras_tos_q[ph_idx];
+        end
       end else if (!CFG_OVER_PIPE) begin
         // Ideal 1-cycle mode (advances only on ftq_ready_i)
         if (ftq_ready_i) begin
@@ -2291,7 +2652,8 @@ module vela_bpu_v2 #(
           if (s3_ras_do_push) ras_valid_q[s3_ras_tos_next] <= 1'b1;
           if (s1_uftb_hit) begin
             cnt_s1_hit_q <= cnt_s1_hit_q + 32'd1;
-            uftb_plru_q  <= plru_uftb_update(uftb_plru_q, s1_uftb_hit_idx);
+            if (CFG_UFTB_SA) uftb_sa_plru_q[s1_uftb_set] <= plru4_update(uftb_sa_plru_q[s1_uftb_set], s1_uftb_hit_idx[1:0]);
+            else             uftb_plru_q                 <= plru_uftb_update(uftb_plru_q, s1_uftb_hit_idx);
           end
           if (s2_btb_hit) begin
             btb_plru_q[s2_btb_set] <= plru4_update(btb_plru_q[s2_btb_set], s2_btb_hit_way);
@@ -2337,10 +2699,12 @@ module vela_bpu_v2 #(
 
           // S1 -> S2 launches whenever FTQ has room
           if (ftq_ready_i) begin
+            logic [GHR_W-1:0] eff_s1_ghr_base;
+            eff_s1_ghr_base            = (CFG_SILENT_GHR && s2_ghr_only_fix) ? s2_ghr_next : ghr_q;
             s2_valid_q                 <= 1'b1;
             s2_reg_q.ftq_idx           <= ftq_alloc_idx_i;
             s2_reg_q.start_pc          <= pc_q;
-            s2_reg_q.entry_ghr         <= ghr_q;
+            s2_reg_q.entry_ghr         <= eff_s1_ghr_base;
             s2_reg_q.entry_phr         <= phr_q;
             s2_reg_q.entry_ras_tos     <= ras_tos_q;
             s2_reg_q.entry_ras_top_val <= s1_ras_top_val;
@@ -2355,16 +2719,20 @@ module vela_bpu_v2 #(
             s2_reg_q.s1_ras_tos_next   <= s1_ras_tos_next;
 
             pc_q      <= s1_next_pc;
-            ghr_q     <= s1_ghr_next;
+            ghr_q     <= ghr_apply(eff_s1_ghr_base, s1_ghr_sh_cnt, s1_ghr_sh_bits);
             phr_q     <= s1_phr_next;
             ras_tos_q <= s1_ras_tos_next;
             if (s1_ras_do_push) ras_valid_q[s1_ras_tos_next] <= 1'b1;
             if (s1_uftb_hit) begin
               cnt_s1_hit_q <= cnt_s1_hit_q + 32'd1;
-              uftb_plru_q  <= plru_uftb_update(uftb_plru_q, s1_uftb_hit_idx);
+              if (CFG_UFTB_SA) uftb_sa_plru_q[s1_uftb_set] <= plru4_update(uftb_sa_plru_q[s1_uftb_set], s1_uftb_hit_idx[1:0]);
+              else             uftb_plru_q                 <= plru_uftb_update(uftb_plru_q, s1_uftb_hit_idx);
             end
           end else begin
             s2_valid_q <= 1'b0;
+            if (CFG_SILENT_GHR && s2_ghr_only_fix) begin
+              ghr_q <= s2_ghr_next;
+            end
           end
         end
       end
@@ -2373,39 +2741,114 @@ module vela_bpu_v2 #(
       // C. uFTB & Main FTB Valid / PLRU Training
       // ----------------------------------------------------------------------
       if (t_btb_do_write) begin
-        uftb_valid_q[t_uftb_wr_idx]          <= 1'b1;
-        uftb_plru_q                          <= plru_uftb_update(uftb_plru_q, t_uftb_wr_idx);
+        if (CFG_UFTB_SA) begin
+          uftb_sa_valid_q[t_uftb_set][t_uftb_sa_wr_way] <= 1'b1;
+          uftb_sa_plru_q[t_uftb_set]                    <= plru4_update(uftb_sa_plru_q[t_uftb_set], t_uftb_sa_wr_way);
+        end else begin
+          uftb_valid_q[t_uftb_wr_idx] <= 1'b1;
+          uftb_plru_q                 <= plru_uftb_update(uftb_plru_q, t_uftb_wr_idx);
+        end
         btb_valid_q[t_btb_set][t_btb_wr_way] <= 1'b1;
         btb_plru_q[t_btb_set]                <= plru4_update(btb_plru_q[t_btb_set], t_btb_wr_way);
-      end else if (t_en) begin
-        if (t_uftb_hit) uftb_plru_q           <= plru_uftb_update(uftb_plru_q, t_uftb_hit_idx);
-        if (t_btb_hit)  btb_plru_q[t_btb_set] <= plru4_update(btb_plru_q[t_btb_set], t_btb_hit_way);
-      end else if (CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) &&
-                   !s3_ovrd && s2_valid_q && s2_btb_hit && !s2_reg_q.s1_hit) begin
-        // Fast uFTB refill on S2 Main FTB hit after uFTB miss/eviction
-        logic [UFTB_IDX_W-1:0] ref_idx;
-        ref_idx = plru_uftb_victim(uftb_valid_q, uftb_plru_q);
-        uftb_valid_q[ref_idx] <= 1'b1;
-        uftb_plru_q           <= plru_uftb_update(uftb_plru_q, ref_idx);
+      end else begin
+        if (t_en && t_btb_hit) btb_plru_q[t_btb_set] <= plru4_update(btb_plru_q[t_btb_set], t_btb_hit_way);
+        if (CFG_UFTB_FIX) begin
+          if (CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) && !ifu_phantom_redir_i.valid &&
+              !s3_ovrd && s2_valid_q && s2_btb_hit && !s2_reg_q.s1_hit &&
+              (!CFG_SILENT_GHR || s2_taken_any)) begin
+            if (CFG_UFTB_SA) begin
+              logic [UFTB_SA_SET_W-1:0] ref_set;
+              logic [1:0]               ref_way;
+              ref_set = calc_uftb_set(s2_in_pc);
+              ref_way = plru4_victim(uftb_sa_valid_q[ref_set], uftb_sa_plru_q[ref_set]);
+              uftb_sa_valid_q[ref_set][ref_way] <= 1'b1;
+              uftb_sa_plru_q[ref_set]           <= plru4_update(uftb_sa_plru_q[ref_set], ref_way);
+            end else begin
+              logic [UFTB_IDX_W-1:0] ref_idx;
+              ref_idx = plru_uftb_victim(uftb_valid_q, uftb_plru_q);
+              uftb_valid_q[ref_idx] <= 1'b1;
+              uftb_plru_q           <= plru_uftb_update(uftb_plru_q, ref_idx);
+            end
+          end else if (t_en && t_uftb_hit) begin
+            if (CFG_UFTB_SA) uftb_sa_plru_q[t_uftb_set] <= plru4_update(uftb_sa_plru_q[t_uftb_set], t_uftb_sa_hit_way);
+            else             uftb_plru_q                <= plru_uftb_update(uftb_plru_q, t_uftb_hit_idx);
+          end
+        end else if (t_en) begin
+          if (t_uftb_hit) begin
+            if (CFG_UFTB_SA) uftb_sa_plru_q[t_uftb_set] <= plru4_update(uftb_sa_plru_q[t_uftb_set], t_uftb_sa_hit_way);
+            else             uftb_plru_q                <= plru_uftb_update(uftb_plru_q, t_uftb_hit_idx);
+          end
+        end else if (CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) && !ifu_phantom_redir_i.valid &&
+                     !s3_ovrd && s2_valid_q && s2_btb_hit && !s2_reg_q.s1_hit) begin
+          // Fast uFTB refill on S2 Main FTB hit after uFTB miss/eviction
+          if (CFG_UFTB_SA) begin
+            logic [UFTB_SA_SET_W-1:0] ref_set;
+            logic [1:0]               ref_way;
+            ref_set = calc_uftb_set(s2_in_pc);
+            ref_way = plru4_victim(uftb_sa_valid_q[ref_set], uftb_sa_plru_q[ref_set]);
+            uftb_sa_valid_q[ref_set][ref_way] <= 1'b1;
+            uftb_sa_plru_q[ref_set]           <= plru4_update(uftb_sa_plru_q[ref_set], ref_way);
+          end else begin
+            logic [UFTB_IDX_W-1:0] ref_idx;
+            ref_idx = plru_uftb_victim(uftb_valid_q, uftb_plru_q);
+            uftb_valid_q[ref_idx] <= 1'b1;
+            uftb_plru_q           <= plru_uftb_update(uftb_plru_q, ref_idx);
+          end
+        end
+      end
+
+      // M18 Phantom-Branch Guard: immediately invalidate phantom entry in uFTB & Main FTB
+      if (!flush_i && !(br_redir_i.valid && br_redir_i.mispred) && ifu_phantom_redir_i.valid) begin
+        logic [BTB_SET_W-1:0] ph_b_set;
+        logic [BTB_TAG_W-1:0] ph_b_tag;
+        ph_b_set = calc_btb_set(ifu_phantom_redir_i.start_pc);
+        ph_b_tag = calc_btb_tag(ifu_phantom_redir_i.start_pc);
+        for (int w = 0; w < BTB_WAYS; w++) begin
+          if (btb_valid_q[ph_b_set][w] && (btb_data_q[ph_b_set][w].tag == ph_b_tag)) begin
+            btb_valid_q[ph_b_set][w] <= 1'b0;
+          end
+        end
+        if (CFG_UFTB_SA) begin
+          logic [UFTB_SA_SET_W-1:0] ph_u_set;
+          logic [UFTB_SA_TAG_W-1:0] ph_u_tag;
+          ph_u_set = calc_uftb_set(ifu_phantom_redir_i.start_pc);
+          ph_u_tag = calc_uftb_tag(ifu_phantom_redir_i.start_pc);
+          for (int w = 0; w < UFTB_SA_WAYS; w++) begin
+            if (uftb_sa_valid_q[ph_u_set][w] && (uftb_sa_data_q[ph_u_set][w].tag == ph_u_tag)) begin
+              uftb_sa_valid_q[ph_u_set][w] <= 1'b0;
+            end
+          end
+        end else begin
+          logic [BLK_TAG_W-1:0] ph_blk_tag;
+          ph_blk_tag = calc_blk_tag(ifu_phantom_redir_i.start_pc);
+          for (int i = 0; i < UFTB_ENTRIES; i++) begin
+            if (uftb_valid_q[i] && (uftb_data_q[i].blk_tag == ph_blk_tag)) begin
+              uftb_valid_q[i] <= 1'b0;
+            end
+          end
+        end
       end
 
       // ----------------------------------------------------------------------
-      // D. Bimodal, 6-Table TAGE Valid Bits, USE_ALT_ON_NA & Periodic Scrub
+      // D. Bimodal, 6/8-Table TAGE Valid Bits, USE_ALT_ON_NA & Periodic Scrub
       // ----------------------------------------------------------------------
       if (t_en && t_is_br) begin
-        if (t_prov_bank == 3'd0) begin
+        if (t_prov_bank == 4'd0) begin
           bim_q[t_bim_idx] <= sat2_upd(bim_q[t_bim_idx], t_taken);
         end
-        if ((t_prov_bank != 3'd0) && t_prov_weak && (t_prov_dir != t_alt_dir)) begin
-          use_alt_on_na_q <= sat4_upd(use_alt_on_na_q, (t_alt_dir == t_taken));
+        if ((t_prov_bank != 4'd0) && t_prov_weak && (t_prov_dir != t_alt_dir)) begin
+          use_alt_on_na_q                <= sat4_upd(use_alt_on_na_q, (t_alt_dir == t_taken));
+          use_alt_tbl_q[t_br_pc[3:0]]    <= sat4_upd(use_alt_tbl_q[t_br_pc[3:0]], (t_alt_dir == t_taken));
         end
         case (t_tage_alloc_bank)
-          3'd1: tage_valid_q[0][t_t_idx[0]] <= 1'b1;
-          3'd2: tage_valid_q[1][t_t_idx[1]] <= 1'b1;
-          3'd3: tage_valid_q[2][t_t_idx[2]] <= 1'b1;
-          3'd4: tage_valid_q[3][t_t_idx[3]] <= 1'b1;
-          3'd5: tage_valid_q[4][t_t_idx[4]] <= 1'b1;
-          3'd6: tage_valid_q[5][t_t_idx[5]] <= 1'b1;
+          4'd1: tage_valid_q[0][t_t_idx[0]] <= 1'b1;
+          4'd2: tage_valid_q[1][t_t_idx[1]] <= 1'b1;
+          4'd3: tage_valid_q[2][t_t_idx[2]] <= 1'b1;
+          4'd4: tage_valid_q[3][t_t_idx[3]] <= 1'b1;
+          4'd5: tage_valid_q[4][t_t_idx[4]] <= 1'b1;
+          4'd6: tage_valid_q[5][t_t_idx[5]] <= 1'b1;
+          4'd7: if (CFG_TAGE_BIG) tage_valid_q[6][t_t_idx[6]] <= 1'b1;
+          4'd8: if (CFG_TAGE_BIG) tage_valid_q[7][t_t_idx[7]] <= 1'b1;
           default: ;
         endcase
         tage_br_cnt_q <= tage_br_cnt_q + 8'd1;
@@ -2427,6 +2870,8 @@ module vela_bpu_v2 #(
           3'd2: itt_valid_q[1][t_it_idx[1]] <= 1'b1;
           3'd3: itt_valid_q[2][t_it_idx[2]] <= 1'b1;
           3'd4: itt_valid_q[3][t_it_idx[3]] <= 1'b1;
+          3'd5: if (CFG_ITTAGE_BIG) itt_valid_q[4][t_it_idx[4]] <= 1'b1;
+          3'd6: if (CFG_ITTAGE_BIG) itt_valid_q[5][t_it_idx[5]] <= 1'b1;
           default: ;
         endcase
       end
@@ -2581,6 +3026,8 @@ module vela_bpu_v2 #(
                           (br_redir_i.is_rvc ? {{(VELA_PC_HW_W-1){1'b0}}, 1'b1}
                                              : {{(VELA_PC_HW_W-2){1'b0}}, 2'd2});
         end
+      end else if (ifu_phantom_redir_i.valid) begin
+        // No speculative RAS push on phantom recovery
       end else if (!CFG_OVER_PIPE) begin
         if (ftq_ready_i && s3_ras_do_push) ras_q[s3_ras_tos_next] <= s3_ras_push_val;
       end else if (s3_ovrd) begin
@@ -2595,7 +3042,132 @@ module vela_bpu_v2 #(
     // ------------------------------------------------------------------------
     // 4. uFTB Payload Update (2-Slot Isomorphic + Fast 2-bit Counter + S2 Refill)
     // ------------------------------------------------------------------------
-    if (t_btb_do_write) begin
+    if (CFG_UFTB_SA) begin
+      // M18 T2A: 4-Way Set-Associative SRAM-Mappable uFTB (16b tag)
+      if (t_btb_do_write) begin
+        uftb_sa_entry_t nxt_s;
+        if (t_uftb_hit) begin
+          nxt_s = uftb_sa_data_q[t_uftb_set][t_uftb_sa_hit_way];
+          if (nxt_s.s0_valid && (nxt_s.s0_off == t_abs_off)) begin
+            nxt_s.s0_rvc  = train_i.slot_is_rvc[0];
+            nxt_s.s0_type = t_cfi_type;
+            nxt_s.s0_tgt  = train_i.actual_target;
+            nxt_s.s0_ctr  = sat2_upd(nxt_s.s0_ctr, t_taken);
+          end else if (nxt_s.s1_valid && (nxt_s.s1_off == t_abs_off)) begin
+            nxt_s.s1_rvc  = train_i.slot_is_rvc[0];
+            nxt_s.s1_type = t_cfi_type;
+            nxt_s.s1_tgt  = train_i.actual_target;
+            nxt_s.s1_ctr  = sat2_upd(nxt_s.s1_ctr, t_taken);
+          end else if (!nxt_s.s0_valid) begin
+            nxt_s.s0_valid = 1'b1;
+            nxt_s.s0_off   = t_abs_off;
+            nxt_s.s0_rvc   = train_i.slot_is_rvc[0];
+            nxt_s.s0_type  = t_cfi_type;
+            nxt_s.s0_tgt   = train_i.actual_target;
+            nxt_s.s0_ctr   = 2'b10;
+          end else if (t_abs_off < nxt_s.s0_off) begin
+            nxt_s.s1_valid = 1'b1;
+            nxt_s.s1_off   = nxt_s.s0_off;
+            nxt_s.s1_rvc   = nxt_s.s0_rvc;
+            nxt_s.s1_type  = nxt_s.s0_type;
+            nxt_s.s1_tgt   = nxt_s.s0_tgt;
+            nxt_s.s1_ctr   = nxt_s.s0_ctr;
+            nxt_s.s0_valid = 1'b1;
+            nxt_s.s0_off   = t_abs_off;
+            nxt_s.s0_rvc   = train_i.slot_is_rvc[0];
+            nxt_s.s0_type  = t_cfi_type;
+            nxt_s.s0_tgt   = train_i.actual_target;
+            nxt_s.s0_ctr   = 2'b10;
+          end else begin
+            nxt_s.s1_valid = 1'b1;
+            nxt_s.s1_off   = t_abs_off;
+            nxt_s.s1_rvc   = train_i.slot_is_rvc[0];
+            nxt_s.s1_type  = t_cfi_type;
+            nxt_s.s1_tgt   = train_i.actual_target;
+            nxt_s.s1_ctr   = 2'b10;
+          end
+        end else begin
+          nxt_s          = '0;
+          nxt_s.tag      = t_uftb_tag;
+          nxt_s.s0_valid = 1'b1;
+          nxt_s.s0_off   = t_abs_off;
+          nxt_s.s0_rvc   = train_i.slot_is_rvc[0];
+          nxt_s.s0_type  = t_cfi_type;
+          nxt_s.s0_tgt   = train_i.actual_target;
+          nxt_s.s0_ctr   = 2'b10;
+          nxt_s.s1_valid = 1'b0;
+        end
+        uftb_sa_data_q[t_uftb_set][t_uftb_sa_wr_way] <= nxt_s;
+      end else if (CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) && !ifu_phantom_redir_i.valid &&
+                   !s3_ovrd && s2_valid_q && s2_btb_hit && !s2_reg_q.s1_hit &&
+                   (!CFG_UFTB_FIX || !CFG_SILENT_GHR || s2_taken_any)) begin
+        logic [UFTB_SA_SET_W-1:0] ref_set;
+        logic [1:0]               ref_way;
+        uftb_sa_entry_t           ref_s;
+        ref_set        = calc_uftb_set(s2_in_pc);
+        ref_way        = plru4_victim(uftb_sa_valid_q[ref_set], uftb_sa_plru_q[ref_set]);
+        ref_s          = '0;
+        ref_s.tag      = calc_uftb_tag(s2_in_pc);
+        ref_s.s0_valid = s2_btb_e.s0_valid;
+        ref_s.s0_off   = s2_btb_e.s0_off;
+        ref_s.s0_rvc   = s2_btb_e.s0_rvc;
+        ref_s.s0_type  = s2_btb_e.s0_type;
+        ref_s.s0_tgt   = s2_btb_e.s0_tgt;
+        ref_s.s0_ctr   = s2_s0_taken ? 2'b10 : 2'b01;
+        ref_s.s1_valid = s2_btb_e.s1_valid;
+        ref_s.s1_off   = s2_btb_e.s1_off;
+        ref_s.s1_rvc   = s2_btb_e.s1_rvc;
+        ref_s.s1_type  = s2_btb_e.s1_type;
+        ref_s.s1_tgt   = s2_btb_e.s1_tgt;
+        ref_s.s1_ctr   = s2_s1_taken ? 2'b10 : 2'b01;
+        uftb_sa_data_q[ref_set][ref_way] <= ref_s;
+      end else if (CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) && !ifu_phantom_redir_i.valid &&
+                   !s3_ovrd && s2_ovrd && s2_btb_hit && s2_reg_q.s1_hit &&
+                   uftb_sa_valid_q[calc_uftb_set(s2_in_pc)][s2_reg_q.s1_uftb_idx[1:0]] &&
+                   (uftb_sa_data_q[calc_uftb_set(s2_in_pc)][s2_reg_q.s1_uftb_idx[1:0]].tag == calc_uftb_tag(s2_in_pc))) begin
+        logic [UFTB_SA_SET_W-1:0] syn_set;
+        logic [1:0]               syn_way;
+        uftb_sa_entry_t           syn_s;
+        syn_set        = calc_uftb_set(s2_in_pc);
+        syn_way        = s2_reg_q.s1_uftb_idx[1:0];
+        syn_s          = uftb_sa_data_q[syn_set][syn_way];
+        syn_s.s0_valid = s2_btb_e.s0_valid;
+        syn_s.s0_off   = s2_btb_e.s0_off;
+        syn_s.s0_rvc   = s2_btb_e.s0_rvc;
+        syn_s.s0_type  = s2_btb_e.s0_type;
+        syn_s.s0_tgt   = s2_btb_e.s0_tgt;
+        syn_s.s0_ctr   = s2_s0_taken ? 2'b10 : 2'b01;
+        syn_s.s1_valid = s2_btb_e.s1_valid;
+        syn_s.s1_off   = s2_btb_e.s1_off;
+        syn_s.s1_rvc   = s2_btb_e.s1_rvc;
+        syn_s.s1_type  = s2_btb_e.s1_type;
+        syn_s.s1_tgt   = s2_btb_e.s1_tgt;
+        syn_s.s1_ctr   = s2_s1_taken ? 2'b10 : 2'b01;
+        uftb_sa_data_q[syn_set][syn_way] <= syn_s;
+      end else if (CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) && !ifu_phantom_redir_i.valid &&
+                   s3_ovrd && s3_reg_q.s1_hit &&
+                   uftb_sa_valid_q[calc_uftb_set(s3_in.start_pc)][s3_reg_q.s1_uftb_idx[1:0]] &&
+                   (uftb_sa_data_q[calc_uftb_set(s3_in.start_pc)][s3_reg_q.s1_uftb_idx[1:0]].tag == calc_uftb_tag(s3_in.start_pc))) begin
+        logic [UFTB_SA_SET_W-1:0] s3_set;
+        logic [1:0]               s3_way;
+        s3_set = calc_uftb_set(s3_in.start_pc);
+        s3_way = s3_reg_q.s1_uftb_idx[1:0];
+        if (s3_in.s0_elig && ((s3_in.s0_type == CFI_IND) || (s3_in.s0_type == CFI_ICALL))) begin
+          uftb_sa_data_q[s3_set][s3_way].s0_tgt <= s3_s0_tgt;
+        end
+        if (s3_in.s1_elig && ((s3_in.s1_type == CFI_IND) || (s3_in.s1_type == CFI_ICALL))) begin
+          uftb_sa_data_q[s3_set][s3_way].s1_tgt <= s3_s1_tgt;
+        end
+      end else if (t_en && t_is_br && !t_taken && t_uftb_hit) begin
+        if (uftb_sa_data_q[t_uftb_set][t_uftb_sa_hit_way].s0_valid &&
+            (uftb_sa_data_q[t_uftb_set][t_uftb_sa_hit_way].s0_off == t_abs_off)) begin
+          uftb_sa_data_q[t_uftb_set][t_uftb_sa_hit_way].s0_ctr <= sat2_upd(uftb_sa_data_q[t_uftb_set][t_uftb_sa_hit_way].s0_ctr, 1'b0);
+        end else if (uftb_sa_data_q[t_uftb_set][t_uftb_sa_hit_way].s1_valid &&
+                     (uftb_sa_data_q[t_uftb_set][t_uftb_sa_hit_way].s1_off == t_abs_off)) begin
+          uftb_sa_data_q[t_uftb_set][t_uftb_sa_hit_way].s1_ctr <= sat2_upd(uftb_sa_data_q[t_uftb_set][t_uftb_sa_hit_way].s1_ctr, 1'b0);
+        end
+      end
+    end else if (t_btb_do_write) begin
       uftb_entry_t nxt_u;
       if (t_uftb_hit) begin
         nxt_u = uftb_data_q[t_uftb_hit_idx];
@@ -2649,15 +3221,68 @@ module vela_bpu_v2 #(
         nxt_u.s1_valid = 1'b0;
       end
       uftb_data_q[t_uftb_wr_idx] <= nxt_u;
+    end else if (CFG_UFTB_FIX && CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) && !ifu_phantom_redir_i.valid &&
+                 !s3_ovrd && s2_valid_q && s2_btb_hit && !s2_reg_q.s1_hit &&
+                 (!CFG_SILENT_GHR || s2_taken_any)) begin
+      // M18 T1B: Unstarved taken-only S2 -> uFTB refill
+      logic [UFTB_IDX_W-1:0] ref_idx;
+      uftb_entry_t           ref_u;
+      ref_idx        = plru_uftb_victim(uftb_valid_q, uftb_plru_q);
+      ref_u          = '0;
+      ref_u.blk_tag  = calc_blk_tag(s2_in_pc);
+      ref_u.s0_valid = s2_btb_e.s0_valid;
+      ref_u.s0_off   = s2_btb_e.s0_off;
+      ref_u.s0_rvc   = s2_btb_e.s0_rvc;
+      ref_u.s0_type  = s2_btb_e.s0_type;
+      ref_u.s0_tgt   = s2_btb_e.s0_tgt;
+      ref_u.s0_ctr   = s2_s0_taken ? 2'b10 : 2'b01;
+      ref_u.s1_valid = s2_btb_e.s1_valid;
+      ref_u.s1_off   = s2_btb_e.s1_off;
+      ref_u.s1_rvc   = s2_btb_e.s1_rvc;
+      ref_u.s1_type  = s2_btb_e.s1_type;
+      ref_u.s1_tgt   = s2_btb_e.s1_tgt;
+      ref_u.s1_ctr   = s2_s1_taken ? 2'b10 : 2'b01;
+      uftb_data_q[ref_idx] <= ref_u;
+    end else if (CFG_UFTB_FIX && CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) && !ifu_phantom_redir_i.valid &&
+                 !s3_ovrd && s2_ovrd && s2_btb_hit && s2_reg_q.s1_hit &&
+                 uftb_valid_q[s2_reg_q.s1_uftb_idx] &&
+                 (uftb_data_q[s2_reg_q.s1_uftb_idx].blk_tag == calc_blk_tag(s2_in_pc))) begin
+      // M18 T1B: Unstarved, tag-verified S2 -> uFTB immediate direction sync
+      uftb_entry_t sync_u;
+      sync_u          = uftb_data_q[s2_reg_q.s1_uftb_idx];
+      sync_u.s0_valid = s2_btb_e.s0_valid;
+      sync_u.s0_off   = s2_btb_e.s0_off;
+      sync_u.s0_rvc   = s2_btb_e.s0_rvc;
+      sync_u.s0_type  = s2_btb_e.s0_type;
+      sync_u.s0_tgt   = s2_btb_e.s0_tgt;
+      sync_u.s0_ctr   = s2_s0_taken ? 2'b10 : 2'b01;
+      sync_u.s1_valid = s2_btb_e.s1_valid;
+      sync_u.s1_off   = s2_btb_e.s1_off;
+      sync_u.s1_rvc   = s2_btb_e.s1_rvc;
+      sync_u.s1_type  = s2_btb_e.s1_type;
+      sync_u.s1_tgt   = s2_btb_e.s1_tgt;
+      sync_u.s1_ctr   = s2_s1_taken ? 2'b10 : 2'b01;
+      uftb_data_q[s2_reg_q.s1_uftb_idx] <= sync_u;
+    end else if (CFG_UFTB_FIX && CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) && !ifu_phantom_redir_i.valid &&
+                 s3_ovrd && s3_reg_q.s1_hit &&
+                 uftb_valid_q[s3_reg_q.s1_uftb_idx] &&
+                 (uftb_data_q[s3_reg_q.s1_uftb_idx].blk_tag == calc_blk_tag(s3_in.start_pc))) begin
+      // M18 T1B: Tag-verified S3 -> uFTB indirect-target sync ONLY (eliminates S1<->S2<->S3 branch ping-pong!)
+      if (s3_in.s0_elig && ((s3_in.s0_type == CFI_IND) || (s3_in.s0_type == CFI_ICALL))) begin
+        uftb_data_q[s3_reg_q.s1_uftb_idx].s0_tgt <= s3_s0_tgt;
+      end
+      if (s3_in.s1_elig && ((s3_in.s1_type == CFI_IND) || (s3_in.s1_type == CFI_ICALL))) begin
+        uftb_data_q[s3_reg_q.s1_uftb_idx].s1_tgt <= s3_s1_tgt;
+      end
     end else if (t_en && t_is_br && !t_taken && t_uftb_hit) begin
       if (uftb_data_q[t_uftb_hit_idx].s0_valid && (uftb_data_q[t_uftb_hit_idx].s0_off == t_abs_off)) begin
         uftb_data_q[t_uftb_hit_idx].s0_ctr <= sat2_upd(uftb_data_q[t_uftb_hit_idx].s0_ctr, 1'b0);
       end else if (uftb_data_q[t_uftb_hit_idx].s1_valid && (uftb_data_q[t_uftb_hit_idx].s1_off == t_abs_off)) begin
         uftb_data_q[t_uftb_hit_idx].s1_ctr <= sat2_upd(uftb_data_q[t_uftb_hit_idx].s1_ctr, 1'b0);
       end
-    end else if (CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) &&
+    end else if (!CFG_UFTB_FIX && CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) && !ifu_phantom_redir_i.valid &&
                  s3_ovrd && s3_reg_q.s1_hit) begin
-      // Dynamic S3 -> uFTB counter & indirect-target sync (slashes repeated S3 override bubbles!)
+      // Dynamic S3 -> uFTB counter & indirect-target sync (legacy)
       if (s3_in.s0_elig) begin
         if (s3_in.s0_type == CFI_BR) begin
           uftb_data_q[s3_reg_q.s1_uftb_idx].s0_ctr <= s3_s0_taken ? 2'b10 : 2'b01;
@@ -2672,7 +3297,7 @@ module vela_bpu_v2 #(
           uftb_data_q[s3_reg_q.s1_uftb_idx].s1_tgt <= s3_s1_tgt;
         end
       end
-    end else if (CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) &&
+    end else if (!CFG_UFTB_FIX && CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) && !ifu_phantom_redir_i.valid &&
                  !s3_ovrd && s2_valid_q && s2_btb_hit && !s2_reg_q.s1_hit) begin
       logic [UFTB_IDX_W-1:0] ref_idx;
       uftb_entry_t           ref_u;
@@ -2692,7 +3317,7 @@ module vela_bpu_v2 #(
       ref_u.s1_tgt   = s2_btb_e.s1_tgt;
       ref_u.s1_ctr   = s2_s1_taken ? 2'b10 : 2'b01;
       uftb_data_q[ref_idx] <= ref_u;
-    end else if (CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) &&
+    end else if (!CFG_UFTB_FIX && CFG_OVER_PIPE && !flush_i && !(br_redir_i.valid && br_redir_i.mispred) && !ifu_phantom_redir_i.valid &&
                  !s3_ovrd && s2_ovrd && s2_btb_hit && s2_reg_q.s1_hit) begin
       // Dynamic S2 -> uFTB sync when Main FTB / TAGE overrides an existing uFTB hit
       uftb_entry_t sync_u;
@@ -2765,11 +3390,10 @@ module vela_bpu_v2 #(
     end
 
     // ------------------------------------------------------------------------
-    // 6. 6-Table Geometric TAGE Payload Update (Provider, Useful, Alloc, Scrub)
+    // 6. 6/8-Table Geometric TAGE Payload Update (Provider, Useful, Alloc, Scrub)
     // ------------------------------------------------------------------------
     if (t_en && t_is_br) begin
       // Periodic useful scrub every 256 conditional branches
-      // Value-aware mode: graceful -1 decay preserves u=2/3 high-value entries across scrub cycles
       if (tage_br_cnt_q == 8'hFF) begin
         if (CFG_VAL_AWARE) begin
           if (tage_t0_q[tage_scrub_row_q].u != 2'd0) tage_t0_q[tage_scrub_row_q].u <= tage_t0_q[tage_scrub_row_q].u - 2'd1;
@@ -2778,6 +3402,12 @@ module vela_bpu_v2 #(
           if (tage_t3_q[tage_scrub_row_q].u != 2'd0) tage_t3_q[tage_scrub_row_q].u <= tage_t3_q[tage_scrub_row_q].u - 2'd1;
           if (tage_t4_q[tage_scrub_row_q].u != 2'd0) tage_t4_q[tage_scrub_row_q].u <= tage_t4_q[tage_scrub_row_q].u - 2'd1;
           if (tage_t5_q[tage_scrub_row_q].u != 2'd0) tage_t5_q[tage_scrub_row_q].u <= tage_t5_q[tage_scrub_row_q].u - 2'd1;
+          if (CFG_TAGE_BIG && (tage_t6_q[tage_scrub_row_q[TAGE_EXT_W-1:0]].u != 2'd0))
+            tage_t6_q[tage_scrub_row_q[TAGE_EXT_W-1:0]].u <=
+              tage_t6_q[tage_scrub_row_q[TAGE_EXT_W-1:0]].u - 2'd1;
+          if (CFG_TAGE_BIG && (tage_t7_q[tage_scrub_row_q[TAGE_EXT_W-1:0]].u != 2'd0))
+            tage_t7_q[tage_scrub_row_q[TAGE_EXT_W-1:0]].u <=
+              tage_t7_q[tage_scrub_row_q[TAGE_EXT_W-1:0]].u - 2'd1;
         end else begin
           tage_t0_q[tage_scrub_row_q].u <= 2'd0;
           tage_t1_q[tage_scrub_row_q].u <= 2'd0;
@@ -2785,82 +3415,120 @@ module vela_bpu_v2 #(
           tage_t3_q[tage_scrub_row_q].u <= 2'd0;
           tage_t4_q[tage_scrub_row_q].u <= 2'd0;
           tage_t5_q[tage_scrub_row_q].u <= 2'd0;
+          if (CFG_TAGE_BIG) begin
+            tage_t6_q[tage_scrub_row_q[TAGE_EXT_W-1:0]].u <= 2'd0;
+            tage_t7_q[tage_scrub_row_q[TAGE_EXT_W-1:0]].u <= 2'd0;
+          end
         end
       end
 
       // Provider counter & useful update
-      if ((t_prov_bank == 3'd1) && tage_valid_q[0][t_t_idx[0]] && (tage_t0_q[t_t_idx[0]].tag == t_t_tag[0])) begin
+      if ((t_prov_bank == 4'd1) && tage_valid_q[0][t_t_idx[0]] && (tage_t0_q[t_t_idx[0]].tag == t_t_tag[0])) begin
         tage_t0_q[t_t_idx[0]].ctr <= sat3_upd(tage_t0_q[t_t_idx[0]].ctr, t_taken);
         if (t_heavy_mis && (t_prov_dir != t_taken)) tage_t0_q[t_t_idx[0]].u <= 2'd0;
         else if (t_prov_dir != t_alt_dir)           tage_t0_q[t_t_idx[0]].u <= sat2_upd(tage_t0_q[t_t_idx[0]].u, (t_prov_dir == t_taken));
-      end else if ((t_prov_bank == 3'd2) && tage_valid_q[1][t_t_idx[1]] && (tage_t1_q[t_t_idx[1]].tag == t_t_tag[1])) begin
+      end else if ((t_prov_bank == 4'd2) && tage_valid_q[1][t_t_idx[1]] && (tage_t1_q[t_t_idx[1]].tag == t_t_tag[1])) begin
         tage_t1_q[t_t_idx[1]].ctr <= sat3_upd(tage_t1_q[t_t_idx[1]].ctr, t_taken);
         if (t_heavy_mis && (t_prov_dir != t_taken)) tage_t1_q[t_t_idx[1]].u <= 2'd0;
         else if (t_prov_dir != t_alt_dir)           tage_t1_q[t_t_idx[1]].u <= sat2_upd(tage_t1_q[t_t_idx[1]].u, (t_prov_dir == t_taken));
-      end else if ((t_prov_bank == 3'd3) && tage_valid_q[2][t_t_idx[2]] && (tage_t2_q[t_t_idx[2]].tag == t_t_tag[2])) begin
+      end else if ((t_prov_bank == 4'd3) && tage_valid_q[2][t_t_idx[2]] && (tage_t2_q[t_t_idx[2]].tag == t_t_tag[2])) begin
         tage_t2_q[t_t_idx[2]].ctr <= sat3_upd(tage_t2_q[t_t_idx[2]].ctr, t_taken);
         if (t_heavy_mis && (t_prov_dir != t_taken)) tage_t2_q[t_t_idx[2]].u <= 2'd0;
         else if (t_prov_dir != t_alt_dir)           tage_t2_q[t_t_idx[2]].u <= sat2_upd(tage_t2_q[t_t_idx[2]].u, (t_prov_dir == t_taken));
-      end else if ((t_prov_bank == 3'd4) && tage_valid_q[3][t_t_idx[3]] && (tage_t3_q[t_t_idx[3]].tag == t_t_tag[3])) begin
+      end else if ((t_prov_bank == 4'd4) && tage_valid_q[3][t_t_idx[3]] && (tage_t3_q[t_t_idx[3]].tag == t_t_tag[3])) begin
         tage_t3_q[t_t_idx[3]].ctr <= sat3_upd(tage_t3_q[t_t_idx[3]].ctr, t_taken);
         if (t_heavy_mis && (t_prov_dir != t_taken)) tage_t3_q[t_t_idx[3]].u <= 2'd0;
         else if (t_prov_dir != t_alt_dir)           tage_t3_q[t_t_idx[3]].u <= sat2_upd(tage_t3_q[t_t_idx[3]].u, (t_prov_dir == t_taken));
-      end else if ((t_prov_bank == 3'd5) && tage_valid_q[4][t_t_idx[4]] && (tage_t4_q[t_t_idx[4]].tag == t_t_tag[4])) begin
+      end else if ((t_prov_bank == 4'd5) && tage_valid_q[4][t_t_idx[4]] && (tage_t4_q[t_t_idx[4]].tag == t_t_tag[4])) begin
         tage_t4_q[t_t_idx[4]].ctr <= sat3_upd(tage_t4_q[t_t_idx[4]].ctr, t_taken);
         if (t_heavy_mis && (t_prov_dir != t_taken)) tage_t4_q[t_t_idx[4]].u <= 2'd0;
         else if (t_prov_dir != t_alt_dir)           tage_t4_q[t_t_idx[4]].u <= sat2_upd(tage_t4_q[t_t_idx[4]].u, (t_prov_dir == t_taken));
-      end else if ((t_prov_bank == 3'd6) && tage_valid_q[5][t_t_idx[5]] && (tage_t5_q[t_t_idx[5]].tag == t_t_tag[5])) begin
+      end else if ((t_prov_bank == 4'd6) && tage_valid_q[5][t_t_idx[5]] && (tage_t5_q[t_t_idx[5]].tag == t_t_tag[5])) begin
         tage_t5_q[t_t_idx[5]].ctr <= sat3_upd(tage_t5_q[t_t_idx[5]].ctr, t_taken);
         if (t_heavy_mis && (t_prov_dir != t_taken)) tage_t5_q[t_t_idx[5]].u <= 2'd0;
         else if (t_prov_dir != t_alt_dir)           tage_t5_q[t_t_idx[5]].u <= sat2_upd(tage_t5_q[t_t_idx[5]].u, (t_prov_dir == t_taken));
+      end else if (CFG_TAGE_BIG && (t_prov_bank == 4'd7) && tage_valid_q[6][t_t_idx[6]] &&
+                   (tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].tag == t_t_tag[6])) begin
+        tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].ctr <=
+          sat3_upd(tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].ctr, t_taken);
+        if (t_heavy_mis && (t_prov_dir != t_taken))
+          tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].u <= 2'd0;
+        else if (t_prov_dir != t_alt_dir)
+          tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].u <=
+            sat2_upd(tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].u, (t_prov_dir == t_taken));
+      end else if (CFG_TAGE_BIG && (t_prov_bank == 4'd8) && tage_valid_q[7][t_t_idx[7]] &&
+                   (tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].tag == t_t_tag[7])) begin
+        tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].ctr <=
+          sat3_upd(tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].ctr, t_taken);
+        if (t_heavy_mis && (t_prov_dir != t_taken))
+          tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].u <= 2'd0;
+        else if (t_prov_dir != t_alt_dir)
+          tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].u <=
+            sat2_upd(tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].u, (t_prov_dir == t_taken));
       end
 
       // Allocation or useful decrement on TAGE mispredict
-      // Value-aware mode: heavy mispredicts allocate with u=1 (resists cheap overwrite);
-      // cheap mispredicts cannot erode strongly-useful (u>=2) entries on allocation failure.
-      if (t_tage_alloc_bank == 3'd1) begin
+      if (t_tage_alloc_bank == 4'd1) begin
         tage_t0_q[t_t_idx[0]].tag <= t_t_tag[0];
         tage_t0_q[t_t_idx[0]].ctr <= t_taken ? 3'd4 : 3'd3;
         tage_t0_q[t_t_idx[0]].u   <= t_heavy_mis ? 2'd1 : 2'd0;
-      end else if (t_tage_alloc_bank == 3'd2) begin
+      end else if (t_tage_alloc_bank == 4'd2) begin
         tage_t1_q[t_t_idx[1]].tag <= t_t_tag[1];
         tage_t1_q[t_t_idx[1]].ctr <= t_taken ? 3'd4 : 3'd3;
         tage_t1_q[t_t_idx[1]].u   <= t_heavy_mis ? 2'd1 : 2'd0;
-      end else if (t_tage_alloc_bank == 3'd3) begin
+      end else if (t_tage_alloc_bank == 4'd3) begin
         tage_t2_q[t_t_idx[2]].tag <= t_t_tag[2];
         tage_t2_q[t_t_idx[2]].ctr <= t_taken ? 3'd4 : 3'd3;
         tage_t2_q[t_t_idx[2]].u   <= t_heavy_mis ? 2'd1 : 2'd0;
-      end else if (t_tage_alloc_bank == 3'd4) begin
+      end else if (t_tage_alloc_bank == 4'd4) begin
         tage_t3_q[t_t_idx[3]].tag <= t_t_tag[3];
         tage_t3_q[t_t_idx[3]].ctr <= t_taken ? 3'd4 : 3'd3;
         tage_t3_q[t_t_idx[3]].u   <= t_heavy_mis ? 2'd1 : 2'd0;
-      end else if (t_tage_alloc_bank == 3'd5) begin
+      end else if (t_tage_alloc_bank == 4'd5) begin
         tage_t4_q[t_t_idx[4]].tag <= t_t_tag[4];
         tage_t4_q[t_t_idx[4]].ctr <= t_taken ? 3'd4 : 3'd3;
         tage_t4_q[t_t_idx[4]].u   <= t_heavy_mis ? 2'd1 : 2'd0;
-      end else if (t_tage_alloc_bank == 3'd6) begin
+      end else if (t_tage_alloc_bank == 4'd6) begin
         tage_t5_q[t_t_idx[5]].tag <= t_t_tag[5];
         tage_t5_q[t_t_idx[5]].ctr <= t_taken ? 3'd4 : 3'd3;
         tage_t5_q[t_t_idx[5]].u   <= t_heavy_mis ? 2'd1 : 2'd0;
+      end else if (CFG_TAGE_BIG && (t_tage_alloc_bank == 4'd7)) begin
+        tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].tag <= t_t_tag[6];
+        tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].ctr <= t_taken ? 3'd4 : 3'd3;
+        tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].u   <= t_heavy_mis ? 2'd1 : 2'd0;
+      end else if (CFG_TAGE_BIG && (t_tage_alloc_bank == 4'd8)) begin
+        tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].tag <= t_t_tag[7];
+        tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].ctr <= t_taken ? 3'd4 : 3'd3;
+        tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].u   <= t_heavy_mis ? 2'd1 : 2'd0;
       end else if (t_tage_dec_u_all) begin
-        if ((t_prov_bank < 3'd1) && tage_valid_q[0][t_t_idx[0]] && (tage_t0_q[t_t_idx[0]].u != 2'd0) &&
+        if ((t_prov_bank < 4'd1) && tage_valid_q[0][t_t_idx[0]] && (tage_t0_q[t_t_idx[0]].u != 2'd0) &&
             (!CFG_VAL_AWARE || t_heavy_mis || (tage_t0_q[t_t_idx[0]].u == 2'd1)))
           tage_t0_q[t_t_idx[0]].u <= tage_t0_q[t_t_idx[0]].u - 2'd1;
-        if ((t_prov_bank < 3'd2) && tage_valid_q[1][t_t_idx[1]] && (tage_t1_q[t_t_idx[1]].u != 2'd0) &&
+        if ((t_prov_bank < 4'd2) && tage_valid_q[1][t_t_idx[1]] && (tage_t1_q[t_t_idx[1]].u != 2'd0) &&
             (!CFG_VAL_AWARE || t_heavy_mis || (tage_t1_q[t_t_idx[1]].u == 2'd1)))
           tage_t1_q[t_t_idx[1]].u <= tage_t1_q[t_t_idx[1]].u - 2'd1;
-        if ((t_prov_bank < 3'd3) && tage_valid_q[2][t_t_idx[2]] && (tage_t2_q[t_t_idx[2]].u != 2'd0) &&
+        if ((t_prov_bank < 4'd3) && tage_valid_q[2][t_t_idx[2]] && (tage_t2_q[t_t_idx[2]].u != 2'd0) &&
             (!CFG_VAL_AWARE || t_heavy_mis || (tage_t2_q[t_t_idx[2]].u == 2'd1)))
           tage_t2_q[t_t_idx[2]].u <= tage_t2_q[t_t_idx[2]].u - 2'd1;
-        if (CFG_LONG_TAGE && (t_prov_bank < 3'd4) && tage_valid_q[3][t_t_idx[3]] && (tage_t3_q[t_t_idx[3]].u != 2'd0) &&
+        if (CFG_LONG_TAGE && (t_prov_bank < 4'd4) && tage_valid_q[3][t_t_idx[3]] && (tage_t3_q[t_t_idx[3]].u != 2'd0) &&
             (!CFG_VAL_AWARE || t_heavy_mis || (tage_t3_q[t_t_idx[3]].u == 2'd1)))
           tage_t3_q[t_t_idx[3]].u <= tage_t3_q[t_t_idx[3]].u - 2'd1;
-        if (CFG_LONG_TAGE && (t_prov_bank < 3'd5) && tage_valid_q[4][t_t_idx[4]] && (tage_t4_q[t_t_idx[4]].u != 2'd0) &&
+        if (CFG_LONG_TAGE && (t_prov_bank < 4'd5) && tage_valid_q[4][t_t_idx[4]] && (tage_t4_q[t_t_idx[4]].u != 2'd0) &&
             (!CFG_VAL_AWARE || t_heavy_mis || (tage_t4_q[t_t_idx[4]].u == 2'd1)))
           tage_t4_q[t_t_idx[4]].u <= tage_t4_q[t_t_idx[4]].u - 2'd1;
-        if (CFG_LONG_TAGE && (t_prov_bank < 3'd6) && tage_valid_q[5][t_t_idx[5]] && (tage_t5_q[t_t_idx[5]].u != 2'd0) &&
+        if (CFG_LONG_TAGE && (t_prov_bank < 4'd6) && tage_valid_q[5][t_t_idx[5]] && (tage_t5_q[t_t_idx[5]].u != 2'd0) &&
             (!CFG_VAL_AWARE || t_heavy_mis || (tage_t5_q[t_t_idx[5]].u == 2'd1)))
           tage_t5_q[t_t_idx[5]].u <= tage_t5_q[t_t_idx[5]].u - 2'd1;
+        if (CFG_TAGE_BIG && CFG_LONG_TAGE && (t_prov_bank < 4'd7) && tage_valid_q[6][t_t_idx[6]] &&
+            (tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].u != 2'd0) &&
+            (!CFG_VAL_AWARE || t_heavy_mis || (tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].u == 2'd1)))
+          tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].u <=
+            tage_t6_q[t_t_idx[6][TAGE_EXT_W-1:0]].u - 2'd1;
+        if (CFG_TAGE_BIG && CFG_LONG_TAGE && (t_prov_bank < 4'd8) && tage_valid_q[7][t_t_idx[7]] &&
+            (tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].u != 2'd0) &&
+            (!CFG_VAL_AWARE || t_heavy_mis || (tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].u == 2'd1)))
+          tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].u <=
+            tage_t7_q[t_t_idx[7][TAGE_EXT_W-1:0]].u - 2'd1;
       end
     end
 
@@ -2872,7 +3540,7 @@ module vela_bpu_v2 #(
       logic       do_loop_resync;
 
       next_tr_iter   = loop_train_iter_q[t_loop_idx];
-      do_loop_resync = flush_i || (br_redir_i.valid && br_redir_i.mispred);
+      do_loop_resync = flush_i || (br_redir_i.valid && br_redir_i.mispred) || ifu_phantom_redir_i.valid;
 
       if (!do_loop_resync && (CFG_OVER_PIPE ? s2_valid_q : ftq_ready_i) && !s3_ovrd) begin
         if (s2_s0_is_br && s2_s0_loop_hit) begin
@@ -2981,6 +3649,28 @@ module vela_bpu_v2 #(
         end else begin
           itt_t3_q[t_it_idx[3]].u <= itt_t3_q[t_it_idx[3]].u - 2'd1;
         end
+      end else if (CFG_ITTAGE_BIG && (t_itt_prov == 3'd5) && itt_valid_q[4][t_it_idx[4]] &&
+                   (itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].tag == t_it_tag[4])) begin
+        if (!t_mispred) begin
+          itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].u <=
+            sat2_upd(itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].u, 1'b1);
+        end else if (itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].u == 2'd0) begin
+          itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].tgt <= train_i.actual_target;
+        end else begin
+          itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].u <=
+            itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].u - 2'd1;
+        end
+      end else if (CFG_ITTAGE_BIG && (t_itt_prov == 3'd6) && itt_valid_q[5][t_it_idx[5]] &&
+                   (itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].tag == t_it_tag[5])) begin
+        if (!t_mispred) begin
+          itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].u <=
+            sat2_upd(itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].u, 1'b1);
+        end else if (itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].u == 2'd0) begin
+          itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].tgt <= train_i.actual_target;
+        end else begin
+          itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].u <=
+            itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].u - 2'd1;
+        end
       end
 
       // Allocate into longer ITTAGE table on miss or mispredict
@@ -3000,6 +3690,14 @@ module vela_bpu_v2 #(
         itt_t3_q[t_it_idx[3]].tag <= t_it_tag[3];
         itt_t3_q[t_it_idx[3]].tgt <= train_i.actual_target;
         itt_t3_q[t_it_idx[3]].u   <= 2'd0;
+      end else if (CFG_ITTAGE_BIG && (t_it_alloc_bank == 3'd5)) begin
+        itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].tag <= t_it_tag[4];
+        itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].tgt <= train_i.actual_target;
+        itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].u   <= 2'd0;
+      end else if (CFG_ITTAGE_BIG && (t_it_alloc_bank == 3'd6)) begin
+        itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].tag <= t_it_tag[5];
+        itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].tgt <= train_i.actual_target;
+        itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].u   <= 2'd0;
       end else if (t_it_dec_u_all) begin
         if ((t_itt_prov < 3'd1) && itt_valid_q[0][t_it_idx[0]] && (itt_t0_q[t_it_idx[0]].u != 2'd0))
           itt_t0_q[t_it_idx[0]].u <= itt_t0_q[t_it_idx[0]].u - 2'd1;
@@ -3009,6 +3707,14 @@ module vela_bpu_v2 #(
           itt_t2_q[t_it_idx[2]].u <= itt_t2_q[t_it_idx[2]].u - 2'd1;
         if ((t_itt_prov < 3'd4) && itt_valid_q[3][t_it_idx[3]] && (itt_t3_q[t_it_idx[3]].u != 2'd0))
           itt_t3_q[t_it_idx[3]].u <= itt_t3_q[t_it_idx[3]].u - 2'd1;
+        if (CFG_ITTAGE_BIG && (t_itt_prov < 3'd5) && itt_valid_q[4][t_it_idx[4]] &&
+            (itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].u != 2'd0))
+          itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].u <=
+            itt_t4_q[t_it_idx[4][ITT_EXT_W-1:0]].u - 2'd1;
+        if (CFG_ITTAGE_BIG && (t_itt_prov < 3'd6) && itt_valid_q[5][t_it_idx[5]] &&
+            (itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].u != 2'd0))
+          itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].u <=
+            itt_t5_q[t_it_idx[5][ITT_EXT_W-1:0]].u - 2'd1;
       end
     end
     // ------------------------------------------------------------------------
@@ -3044,8 +3750,13 @@ module vela_bpu_v2 #(
   end
 
   wire unused_bpu_v2_ok = (^flush_pc_i[63:VELA_VADDR_W]) ^ flush_pc_i[0] ^
-                          (^br_redir_i) ^ (^redir_meta_i) ^ (^redir_start_pc_i) ^ (^snap_ptr_q) ^
+                          (^br_redir_i) ^ (^ifu_phantom_redir_i) ^ (^redir_meta_i) ^ (^redir_start_pc_i) ^ (^snap_ptr_q) ^
                           (^t_snap_ras_tos) ^ (^train_i) ^ train_heavy_mispred_i ^ (^wb_dig_i) ^
                           (^s2_btb_e.tag) ^ (^s1_uftb_e.blk_tag) ^ (^wrf_valid_q) ^
+                          (^s1_ghr_next) ^ (^use_alt_on_na_q) ^ (^use_alt_tbl_q[0]) ^
+                          (^uftb_valid_q) ^ (^uftb_plru_q) ^ (^uftb_sa_valid_q[0]) ^ (^uftb_sa_plru_q[0]) ^
+                          (^s2_s0_t_idx) ^ (^s2_s1_t_idx) ^ (^s2_s0_t_tag) ^ (^s2_s1_t_tag) ^
+                          (^s3_s0_it_idx) ^ (^s3_s1_it_idx) ^ (^s3_s0_it_tag) ^ (^s3_s1_it_tag) ^
+                          (^t_t_idx) ^ (^t_t_tag) ^ (^t_it_idx) ^ (^t_it_tag) ^
                           (^s2_reg_q) ^ (^s3_reg_q) ^ (^s3_in);
 endmodule

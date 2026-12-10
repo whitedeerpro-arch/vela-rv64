@@ -36,6 +36,9 @@ module vela_ifu #(
   input  bpu_ovrd_t                           bpu_ovrd_i,
   input  bpu_s3_meta_t                        s3_meta_i,
 
+  // M18 IFU Predecode Phantom-Branch Guard -> FTQ & BPU fast 1-cycle recovery
+  output ifu_phantom_redir_t                  phantom_redir_o,
+
   // IFU -> 128-bit Instruction Memory / L1 I$ + I-TLB
   output logic                                imem_req_valid_o,
   output logic [VELA_XLEN-1:0]                  imem_req_addr_o,
@@ -68,6 +71,7 @@ module vela_ifu #(
   logic [VELA_GPA_W-3:0]     line_exc_tval2_q;
   logic [3:0]              pos_q;      // Current halfword position in 16B line (0..8)
   logic [3:0]              end_pos_q;  // Exclusive stop halfword position in 16B line (1..8)
+  logic                    check_phantom_q; // 1 = verify pred_taken CFI on first scan of current block
 
   // Sequential cross-16B-boundary 32-bit instruction spill state
   logic                    spill_valid_q;
@@ -190,6 +194,7 @@ module vela_ifu #(
   logic                     need_spill_save_c;
   logic                     need_straddle_fetch_c;
   logic                     consumed_spill_c;
+  logic                     phantom_hit_c;
 
   logic [VELA_XLEN-1:0]    aligned_ftq_addr;
   logic [VELA_PC_HW_W-1:0] cur_fall_hw_c;
@@ -212,9 +217,15 @@ module vela_ifu #(
     logic [2:0]  start_hw;
     logic [7:0]  hw_is_32b;
     logic [7:0]  hw_is_cfi;
+    logic [7:0]  hw_is_real_cfi;
     logic [7:0]  hw_start;
     logic [7:0]  hw_after_cfi;
     logic [7:0]  hw_emit;
+    logic [3:0]  cfi_abs_h;
+    logic        cfi_in_blk;
+    logic        cfi_is_valid_start;
+    logic        cfi_is_real;
+    logic        cfi_len_ok;
     logic [3:0]  hw_rank_0, hw_rank_1, hw_rank_2, hw_rank_3;
     logic [3:0]  hw_rank_4, hw_rank_5, hw_rank_6, hw_rank_7;
     logic [3:0]  rank_cnt;
@@ -232,14 +243,29 @@ module vela_ifu #(
     need_spill_save_c     = 1'b0;
     need_straddle_fetch_c = 1'b0;
     consumed_spill_c      = 1'b0;
+    phantom_hit_c         = 1'b0;
     next_pos_c            = active_pos_c;
 
-    // Step 1: Constant-slice per-halfword length & CFI decode (zero muxing)
+    // Step 1: Constant-slice per-halfword length, predicted CFI, and exact RV64GC CFI predecode
     for (int h = 0; h < 8; h++) begin
-      logic [2:0] rel_off_h;
-      hw_is_32b[h] = (active_line_c[{h[2:0], 4'b0000} +: 2] == 2'b11);
-      rel_off_h    = CFG_UNALIGNED_FETCH ? h[2:0] : (h[2:0] - start_hw);
-      hw_is_cfi[h] = cur_req_q.pred_taken && (rel_off_h == cur_req_q.cfi_offset);
+      logic [15:0] hw_bits;
+      logic [2:0]  rel_off_h;
+      logic        is_32b_cfi;
+      logic        is_16b_cfi;
+      hw_bits        = active_line_c[{h[2:0], 4'b0000} +: 16];
+      hw_is_32b[h]   = (hw_bits[1:0] == 2'b11);
+      rel_off_h      = CFG_UNALIGNED_FETCH ? h[2:0] : (h[2:0] - start_hw);
+      hw_is_cfi[h]   = cur_req_q.pred_taken && (rel_off_h == cur_req_q.cfi_offset);
+
+      is_32b_cfi     = (hw_bits[1:0] == 2'b11) &&
+                       ((hw_bits[6:0] == 7'b1101111) || // JAL
+                        ((hw_bits[6:0] == 7'b1100111) && (hw_bits[14:12] == 3'b000)) || // JALR
+                        ((hw_bits[6:0] == 7'b1100011) && (hw_bits[14:12] != 3'b010) && (hw_bits[14:12] != 3'b011))); // BRANCH
+      is_16b_cfi     = ((hw_bits[1:0] == 2'b01) &&
+                        ((hw_bits[15:13] == 3'b101) || (hw_bits[15:13] == 3'b110) || (hw_bits[15:13] == 3'b111))) || // C.J / C.BEQZ / C.BNEZ (RV64C)
+                       ((hw_bits[1:0] == 2'b10) && (hw_bits[15:13] == 3'b100) &&
+                        (hw_bits[6:2] == 5'd0) && (hw_bits[11:7] != 5'd0)); // C.JR / C.JALR (excl. C.EBREAK)
+      hw_is_real_cfi[h] = is_32b_cfi || is_16b_cfi;
     end
 
     // Step 2: 1-bit parallel-prefix instruction boundary start-mask (7 AOI gates)
@@ -263,7 +289,19 @@ module vela_ifu #(
       end
     end
 
-    // Step 2B: Parallel prefix rank per halfword (constant-indexed, no dynamic array writes)
+    // Step 2A: M18 Phantom-Branch Predecode Guard (catches partial-tag FTB/uFTB false hits!)
+    cfi_abs_h          = CFG_UNALIGNED_FETCH
+                         ? {1'b0, cur_req_q.cfi_offset}
+                         : ({1'b0, start_hw} + {1'b0, cur_req_q.cfi_offset});
+    cfi_in_blk         = (cfi_abs_h < cur_blk_lim_c) && (cfi_abs_h >= first_hw);
+    cfi_is_valid_start = cfi_in_blk && hw_start[cfi_abs_h[2:0]];
+    cfi_is_real        = cfi_in_blk && hw_is_real_cfi[cfi_abs_h[2:0]];
+    cfi_len_ok         = cfi_in_blk && ((!hw_is_32b[cfi_abs_h[2:0]]) == cur_req_q.cfi_is_rvc);
+    phantom_hit_c      = check_phantom_q && scan_active_c && !flush_i && !br_mispred_i &&
+                         cur_req_q.pred_taken && !active_err_c &&
+                         !(cfi_is_valid_start && cfi_is_real && cfi_len_ok);
+
+    // Step 2B: Parallel prefix rank per halfword (no dynamic array writes -> fast tooling!)
     hw_rank_0 = sp_v ? 4'd1 : 4'd0;
     hw_rank_1 = hw_rank_0 + {3'd0, hw_start[0]};
     hw_rank_2 = hw_rank_1 + {3'd0, hw_start[1]};
@@ -373,6 +411,17 @@ module vela_ifu #(
       end
 
       next_pos_c = found_overflow ? overflow_pos : last_end_pos;
+
+      // Late-stage parallel gating on phantom_hit_c (keeps 512b data muxes off phantom critical path!)
+      if (phantom_hit_c) begin
+        for (int s = 0; s < ENQ_W; s++) begin
+          scan_pkts_c[s].valid = 1'b0;
+        end
+        block_done_c          = 1'b0;
+        need_spill_save_c     = 1'b0;
+        need_straddle_fetch_c = 1'b0;
+        consumed_spill_c      = 1'b0;
+      end
     end else if ((st_q == IF_STRADDLE) && strad_have_rsp_c && ibuf_can_accept &&
                  !flush_i && !br_mispred_i) begin
       // Complete predicted-taken straddling 32-bit instruction
@@ -393,6 +442,14 @@ module vela_ifu #(
   end
 
   assign ibuf_pkt_o = scan_pkts_c;
+
+  always_comb begin
+    phantom_redir_o          = '0;
+    phantom_redir_o.valid    = phantom_hit_c;
+    phantom_redir_o.ftq_idx  = cur_ftq_idx_q;
+    phantom_redir_o.start_pc = cur_req_q.start_pc;
+    phantom_redir_o.fall_pc  = cur_fall_hw_c;
+  end
 
   // Standard Valid/Ready handshake: imem_req_valid_o & imem_req_addr_o MUST NOT depend on imem_req_ready_i!
   logic want_new_ftq_c;
@@ -426,13 +483,21 @@ module vela_ifu #(
       strad_rsp_valid_q <= 1'b0;
       pos_q             <= 4'd0;
       end_pos_q         <= 4'd8;
+      check_phantom_q   <= 1'b0;
     end else if (flush_i || br_mispred_i) begin
       st_q              <= IF_IDLE;
       spill_valid_q     <= 1'b0;
       strad_rsp_valid_q <= 1'b0;
       pos_q             <= 4'd0;
       end_pos_q         <= 4'd8;
+      check_phantom_q   <= 1'b0;
     end else begin
+      if (launch_new_ftq || ovrd_hit_cur_c) begin
+        check_phantom_q <= 1'b1;
+      end else if (scan_active_c) begin
+        check_phantom_q <= 1'b0;
+      end
+
       if (consumed_spill_c) begin
         spill_valid_q <= 1'b0;
       end
@@ -453,6 +518,11 @@ module vela_ifu #(
               st_q      <= IF_SCAN;
               pos_q     <= wait_start_pos_c;
               end_pos_q <= ovrd_end_pos_c;
+            end else if (phantom_hit_c) begin
+              // M18 Phantom-Branch Guard: cancel pred_taken, redirect BPU/FTQ, re-scan full block next cycle
+              st_q      <= IF_SCAN;
+              pos_q     <= wait_start_pos_c;
+              end_pos_q <= cur_blk_lim_c;
             end else if (CFG_IFU_PIPE && ibuf_can_accept) begin
               if (need_straddle_fetch_c) begin
                 if (imem_req_ready_i) begin
@@ -477,7 +547,10 @@ module vela_ifu #(
           end
         end
         IF_SCAN: begin
-          if (need_straddle_fetch_c) begin
+          if (phantom_hit_c) begin
+            pos_q     <= wait_start_pos_c;
+            end_pos_q <= cur_blk_lim_c;
+          end else if (need_straddle_fetch_c) begin
             if (imem_req_ready_i) begin
               st_q              <= IF_STRADDLE;
               strad_rsp_valid_q <= 1'b0;
@@ -508,6 +581,9 @@ module vela_ifu #(
       cur_req_q     <= ftq_req_i;
     end else if (ovrd_hit_cur_c) begin
       cur_req_q     <= ovrd_req_c;
+    end else if (phantom_hit_c) begin
+      cur_req_q.pred_taken <= 1'b0;
+      cur_req_q.cfi_valid  <= 1'b0;
     end else if (s3_meta_hit_cur_c) begin
       cur_req_q.cfi_low_conf <= s3_meta_i.low_conf;
     end

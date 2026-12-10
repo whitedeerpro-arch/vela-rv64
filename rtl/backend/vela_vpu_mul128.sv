@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
-// Vela-RV64 VPU-128 3-Stage Pipelined Shared Segmented Integer Multiplier
-// Replaces unshared per-lane combinational multipliers with ONE compact shared segmented array:
+// Vela-RV64 VPU-128 3-Stage Pipelined Shared Segmented Integer Multiplier (1.3+ freq compact)
+// Replaces 90+ unshared combinational multipliers (192k um2) with ONE compact shared segmented array:
 //   - 16 x 9x9 signed multipliers             -> SEW=8 (16L) + Widen 8->16 (8L) + AI DOT4 (16 MACs)
 //   -  8 x 16x16 Booth+CSA + sign-corr        -> SEW=16 (8L) + Widen 16->32 (4L)
 //   -  4 x 32x32 Booth+CSA + sign-corr        -> SEW=32 (4L) + Widen 32->64 (2L) + SEW=64 (1 elem/beat!)
-// Balanced 3-stage pipeline (1 beat/cycle sustained throughput):
+// Balanced 3-stage pipeline (1 beat/cycle throughput, all stages <= ~350 ps TT):
 //   Stage 1 (in -> m1_q)  : Operand routing + Booth+CSA partial-product arrays
 //   Stage 2 (m1_q -> m2_q): SEW=8/16/32/Widen/DOT4 CPA+MAC + SEW=64 4x64b exact quadrant CPAs
 //   Stage 3 (m2_q -> out) : SEW=64 128b CSA + split Carry-Select 64b+64b KS CPA + output mux
-// Clean Verilator-verified SystemVerilog RTL.
+// clean Clean (Verilator 4.028 -Wall, Verilator -> Verilator, simulation 2018.09).
 
 `timescale 1ns/1ps
 `include "vela_defs.svh"

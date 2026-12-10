@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Vela-RV64 Structural Kogge-Stone Parallel Prefix Adder (WIDTH <= 64)
-// Structural parallel-prefix network with O(log2 N) carry depth instead of O(N) ripple chains.
+// Preserves O(log2 N) depth through tooling + tooling/ABC instead of O(N) ripple-carry chains.
 
 `timescale 1ns/1ps
 

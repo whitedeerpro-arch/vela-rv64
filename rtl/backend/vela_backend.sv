@@ -21,6 +21,9 @@ module vela_backend #(
   parameter bit CFG_SPEC_LD_WAKE  = 1'b0,
   parameter bit CFG_L1_HIT_PRED     = 1'b1,
   parameter bit CFG_DUAL_LSU        = 1'b1,
+  parameter bit CFG_UNIFIED_MEM_IQ  = 1'b0,
+  parameter int CFG_MEM_IQ_ENTRIES  = 40,
+  parameter bit CFG_ASYM_INT_IQ     = 1'b0,
   parameter bit CFG_OP_HAMMOCK_PRED = 1'b0,
   parameter bit CFG_OP_DFG_FUSION   = 1'b0,
   parameter bit CFG_DFG_DEAD_ELIM   = 1'b0
@@ -70,17 +73,21 @@ module vela_backend #(
   output mem_issue_t                              mem1_issue_o,
   output logic [VELA_FTQ_W-1:0]                     mem1_ftq_idx_o,
   output logic [VELA_FETCH_OFF_W-1:0]               mem1_ftq_off_o,
+  output mem_std_t                                mem_std_o,
   output logic [VELA_ROB_W-1:0]                     rob_head_o,
   input  logic                                    mem_issue_ready_i,
   input  cdb_wb_t                                 mem_wb_i,
   input  logic                                    mem1_issue_ready_i,
   input  cdb_wb_t                                 mem1_wb_i,
+  input  logic                                    std_done_valid_i,
+  input  logic [VELA_ROB_W-1:0]                     std_done_rob_idx_i,
   input  logic                                    sq_empty_i,
   input  logic                                    mem_viol_valid_i,
   input  logic [VELA_ROB_W-1:0]                     mem_viol_rob_idx_i,
   output logic                                    mem_replay_o,
   output logic [VELA_XLEN-1:0]                      mem_replay_pc_o,
   output logic                                    commit_store_o,
+  output logic [2:0]                              commit_store_cnt_o,
   output logic [VELA_SQ_W-1:0]                      commit_sq_idx_o,
   output logic                                    commit_load_o,
   output logic [2:0]                              commit_load_cnt_o,
@@ -186,11 +193,14 @@ module vela_backend #(
   assign iq1_is_bku_slow = CFG_BKU_PIPE2 && (iq1_uop.fu_cat == FU_BKU) && is_bku_slow_op(iq1_uop.sub_op);
 
   // Issue-stage pipeline registers (used when CFG_PIPE_ISSUE != 0)
-  logic                iss0_v_q, iss1_v_q, iss2_v_q, iss3_v_q, issm_v_q, issm1_v_q, issf_v_q;
-  rn_uop_t             iss0_uop_q, iss1_uop_q, iss2_uop_q, iss3_uop_q, issm_uop_q, issm1_uop_q, issf_uop_q;
-  logic [VELA_IQ_W-1:0]  iq0_idx_unused, iq1_idx_unused, iq2_idx_unused, iq3_idx_unused, iqf_idx_unused;
-  logic [VELA_IQ_W-1:0]  iqm_idx, iqm1_idx;
-  logic [VELA_IQ_W-1:0]  issm_iq_idx_q, issm1_iq_idx_q;
+  localparam int MEM_IQ_IDX_W = 6; // Supports unified vela_iq_mem2p up to 64 entries (32/40E)
+  logic                     iss0_v_q, iss1_v_q, iss2_v_q, iss3_v_q, issm_v_q, issm1_v_q, issf_v_q;
+  rn_uop_t                  iss0_uop_q, iss1_uop_q, iss2_uop_q, iss3_uop_q, issm_uop_q, issm1_uop_q, issf_uop_q;
+  logic [VELA_IQ_W-1:0]       iq0_idx_unused, iq1_idx_unused, iq2_idx_unused, iq3_idx_unused, iqf_idx_unused;
+  logic [MEM_IQ_IDX_W-1:0]  iqm_idx, iqm1_idx;
+  logic [MEM_IQ_IDX_W-1:0]  issm_iq_idx_q, issm1_iq_idx_q;
+  logic                     iq_std_v, iss_std_v_q, ex_std_v;
+  rn_uop_t                  iq_std_uop, iss_std_uop_q, ex_std_uop;
   logic                iq0_sta_u, iq0_std_u, iq1_sta_u, iq1_std_u;
   logic                iq2_sta_u, iq2_std_u, iq3_sta_u, iq3_std_u, iqf_sta_u, iqf_std_u;
   logic                iqm1_sta_u, iqm1_std_u;
@@ -238,8 +248,8 @@ module vela_backend #(
   assign exm1_killed_now   = br_redir_o.valid && br_redir_o.mispred &&
                              ((exm1_uop.br_dep_mask & br_redir_o.chkpt_mask) != {VELA_BR_MASK_W{1'b0}});
 
-  assign ld0_pred_idx_c    = {exm_uop.ftq_idx, exm_uop.ftq_offset};
-  assign ld1_pred_idx_c    = {exm1_uop.ftq_idx, exm1_uop.ftq_offset};
+  assign ld0_pred_idx_c    = {exm_uop.ftq_idx[4:0], exm_uop.ftq_offset};
+  assign ld1_pred_idx_c    = {exm1_uop.ftq_idx[4:0], exm1_uop.ftq_offset};
   assign ld0_pred_hit_c    = !CFG_L1_HIT_PRED || ld_hit_pred_q[ld0_pred_idx_c][1];
   assign ld1_pred_hit_c    = !CFG_L1_HIT_PRED || ld_hit_pred_q[ld1_pred_idx_c][1];
 
@@ -249,7 +259,7 @@ module vela_backend #(
                              (exm_uop.pd != {VELA_PRF_W{1'b0}}) &&
                              mem_issue_ready_i && !flush_global && !exm_killed_now;
   assign spec_ld_fire_c    = ld0_issue_ok_c && ld0_pred_hit_c;
-  assign spec_ld_wake_pd_c = exm_uop.pd;
+  assign spec_ld_wake_pd_c = (CFG_SPEC_LD_WAKE && (CFG_PIPE_ISSUE == 2)) ? exm_uop.pd : {VELA_PRF_W{1'b0}};
 
   assign spec_ld_hit_c     = (mem_wb_i.valid  && mem_wb_i.rd_en  && (mem_wb_i.rd_dom  == REG_DOM_INT) && (mem_wb_i.pd  == spec_ld_chk_pd_q)) ||
                              (mem1_wb_i.valid && mem1_wb_i.rd_en && (mem1_wb_i.rd_dom == REG_DOM_INT) && (mem1_wb_i.pd == spec_ld_chk_pd_q));
@@ -264,7 +274,7 @@ module vela_backend #(
                               (exm1_uop.pd != {VELA_PRF_W{1'b0}}) &&
                               mem1_issue_ready_i && !flush_global && !exm1_killed_now;
   assign spec_ld1_fire_c    = ld1_issue_ok_c && ld1_pred_hit_c;
-  assign spec_ld1_wake_pd_c = exm1_uop.pd;
+  assign spec_ld1_wake_pd_c = (CFG_DUAL_LSU && CFG_SPEC_LD_WAKE && (CFG_PIPE_ISSUE == 2)) ? exm1_uop.pd : {VELA_PRF_W{1'b0}};
 
   assign spec_ld1_hit_c     = (mem1_wb_i.valid && mem1_wb_i.rd_en && (mem1_wb_i.rd_dom == REG_DOM_INT) && (mem1_wb_i.pd == spec_ld1_chk_pd_q)) ||
                               (mem_wb_i.valid  && mem_wb_i.rd_en  && (mem_wb_i.rd_dom  == REG_DOM_INT) && (mem_wb_i.pd  == spec_ld1_chk_pd_q));
@@ -356,12 +366,16 @@ module vela_backend #(
       assign iqf_rdy         = !vfpu64_req_v && fpu0_ready && !(iqf_is_ds && fpu1_busy);
       assign issm_hold_v     = 1'b0;
       assign issm_replay_v   = 1'b0;
-      assign issm_iq_idx_q   = {VELA_IQ_W{1'b0}};
+      assign issm_iq_idx_q   = {MEM_IQ_IDX_W{1'b0}};
       assign issm1_hold_v    = 1'b0;
       assign issm1_replay_v  = 1'b0;
-      assign issm1_iq_idx_q  = {VELA_IQ_W{1'b0}};
+      assign issm1_iq_idx_q  = {MEM_IQ_IDX_W{1'b0}};
       assign issm_sta_only_q = 1'b0;
       assign issm_std_only_q = 1'b0;
+      assign ex_std_v        = iq_std_v;
+      assign ex_std_uop      = iq_std_uop;
+      assign iss_std_v_q     = 1'b0;
+      assign iss_std_uop_q   = '0;
       assign ex0_v           = iq0_v;
       assign ex0_uop         = iq0_uop;
       assign ex1_v           = iq1_v && iq1_rdy;
@@ -413,13 +427,15 @@ module vela_backend #(
       assign exf_uop         = issf_uop_q;
       assign exm_is_sta_only = issm_sta_only_q;
       assign exm_is_std_only = issm_std_only_q;
+      assign ex_std_v        = iss_std_v_q;
+      assign ex_std_uop      = iss_std_uop_q;
       assign ex1_mdu_fire    = iss1_v_q && (iss1_uop_q.fu_cat == FU_MDU) && mdu_req_rdy;
 
       always_ff @(posedge clk_i or negedge rst_ni) begin
         if (!rst_ni) begin
-          iss0_v_q <= 1'b0; iss1_v_q <= 1'b0; iss2_v_q <= 1'b0; iss3_v_q <= 1'b0; issm_v_q <= 1'b0; issm1_v_q <= 1'b0; issf_v_q <= 1'b0;
+          iss0_v_q <= 1'b0; iss1_v_q <= 1'b0; iss2_v_q <= 1'b0; iss3_v_q <= 1'b0; issm_v_q <= 1'b0; issm1_v_q <= 1'b0; issf_v_q <= 1'b0; iss_std_v_q <= 1'b0;
         end else if (flush_global) begin
-          iss0_v_q <= 1'b0; iss1_v_q <= 1'b0; iss2_v_q <= 1'b0; iss3_v_q <= 1'b0; issm_v_q <= 1'b0; issm1_v_q <= 1'b0; issf_v_q <= 1'b0;
+          iss0_v_q <= 1'b0; iss1_v_q <= 1'b0; iss2_v_q <= 1'b0; iss3_v_q <= 1'b0; issm_v_q <= 1'b0; issm1_v_q <= 1'b0; issf_v_q <= 1'b0; iss_std_v_q <= 1'b0;
         end else begin
           logic br_mis;
           br_mis = br_redir_o.valid && br_redir_o.mispred;
@@ -427,6 +443,7 @@ module vela_backend #(
           iss0_v_q <= iq0_v && !(br_mis && ((iq0_uop.br_dep_mask & br_redir_o.chkpt_mask) != {VELA_BR_MASK_W{1'b0}}));
           iss2_v_q <= iq2_v && !(br_mis && ((iq2_uop.br_dep_mask & br_redir_o.chkpt_mask) != {VELA_BR_MASK_W{1'b0}}));
           iss3_v_q <= iq3_v && !(br_mis && ((iq3_uop.br_dep_mask & br_redir_o.chkpt_mask) != {VELA_BR_MASK_W{1'b0}}));
+          iss_std_v_q <= iq_std_v && !(br_mis && ((iq_std_uop.br_dep_mask & br_redir_o.chkpt_mask) != {VELA_BR_MASK_W{1'b0}}));
 
           if (iss1_can_consume) begin
             iss1_v_q <= iq1_v && !(br_mis && ((iq1_uop.br_dep_mask & br_redir_o.chkpt_mask) != {VELA_BR_MASK_W{1'b0}}));
@@ -477,6 +494,9 @@ module vela_backend #(
         if (!issm1_replay_v && iqm1_v) begin
           issm1_uop_q    <= iqm1_uop;
           issm1_iq_idx_q <= iqm1_idx;
+        end
+        if (iq_std_v) begin
+          iss_std_uop_q <= iq_std_uop;
         end
       end
     end
@@ -555,9 +575,15 @@ module vela_backend #(
                                      ((ex0_uop.br_dep_mask & br_redir_o.chkpt_mask) != {VELA_BR_MASK_W{1'b0}}))));
   assign ham_pred_wake_pid_c = (CFG_PIPE_ISSUE == 2) ? iq0_uop.ham_pid : ex0_uop.ham_pid;
 
+  localparam int INT01_E = CFG_ASYM_INT_IQ ? 32 : VELA_IQ_ENTRIES;
+  localparam int INT23_E = CFG_ASYM_INT_IQ ? 16 : VELA_IQ_ENTRIES;
+  localparam int INT23_W = CFG_ASYM_INT_IQ ? 4  : VELA_IQ_W;
+
   vela_iq #(
     .MY_IQ_SEL         (IQ_SEL_INT0),
     .SERIAL_BARRIER    (1'b0),
+    .ENTRIES           (INT01_E),
+    .IDX_W             (VELA_IQ_W),
     .COMB_WAKEUP       (IQ_COMB_WAKE),
     .CFG_PRIO_SCHED    (CFG_CONF_PRIO),
     .CFG_STA_STD_SPLIT (1'b0),
@@ -600,6 +626,8 @@ module vela_backend #(
   vela_iq #(
     .MY_IQ_SEL         (IQ_SEL_INT1),
     .SERIAL_BARRIER    (1'b0),
+    .ENTRIES           (INT01_E),
+    .IDX_W             (VELA_IQ_W),
     .COMB_WAKEUP       (IQ_COMB_WAKE),
     .CFG_PRIO_SCHED    (CFG_CONF_PRIO),
     .CFG_STA_STD_SPLIT (1'b0)
@@ -638,9 +666,14 @@ module vela_backend #(
     .issue_uop_o           (iq1_uop)
   );
 
+  logic [INT23_W:0]   iq2_free_raw, iq3_free_raw;
+  logic [INT23_W-1:0] iq2_idx_raw, iq3_idx_raw;
+
   vela_iq #(
     .MY_IQ_SEL         (IQ_SEL_INT2),
     .SERIAL_BARRIER    (1'b1),
+    .ENTRIES           (INT23_E),
+    .IDX_W             (INT23_W),
     .COMB_WAKEUP       (IQ_COMB_WAKE),
     .CFG_PRIO_SCHED    (CFG_CONF_PRIO),
     .CFG_STA_STD_SPLIT (1'b0)
@@ -654,7 +687,7 @@ module vela_backend #(
     .block_div_i           (1'b0),
     .block_br_i            (1'b0),
     .disp_uop_i            (disp_uop_i),
-    .free_cnt_o            (iq_int2_free_o),
+    .free_cnt_o            (iq2_free_raw),
     .cdb_wb_i              (iq_wake_bus),
     .spec_ld_wake_v_i      (spec_ld_fire_c),
     .spec_ld_wake_pd_i     (spec_ld_wake_pd_c),
@@ -668,12 +701,12 @@ module vela_backend #(
     .ham_pred_wake_pid_i   (3'd0),
     .issue_ready_i         (1'b1),
     .hold_valid_i          (1'b0),
-    .hold_idx_i            ({VELA_IQ_W{1'b0}}),
+    .hold_idx_i            ({INT23_W{1'b0}}),
     .hold_is_sta_only_i    (1'b0),
     .replay_valid_i        (1'b0),
     .replay_was_sta_only_i (1'b0),
     .issue_valid_o         (iq2_v),
-    .issue_idx_o           (iq2_idx_unused),
+    .issue_idx_o           (iq2_idx_raw),
     .issue_is_sta_only_o   (iq2_sta_u),
     .issue_is_std_only_o   (iq2_std_u),
     .issue_uop_o           (iq2_uop)
@@ -682,6 +715,8 @@ module vela_backend #(
   vela_iq #(
     .MY_IQ_SEL         (IQ_SEL_INT3),
     .SERIAL_BARRIER    (1'b0),
+    .ENTRIES           (INT23_E),
+    .IDX_W             (INT23_W),
     .COMB_WAKEUP       (IQ_COMB_WAKE),
     .CFG_PRIO_SCHED    (CFG_CONF_PRIO),
     .CFG_STA_STD_SPLIT (1'b0)
@@ -695,7 +730,7 @@ module vela_backend #(
     .block_div_i           (1'b0),
     .block_br_i            (1'b0),
     .disp_uop_i            (disp_uop_i),
-    .free_cnt_o            (iq_int3_free_o),
+    .free_cnt_o            (iq3_free_raw),
     .cdb_wb_i              (iq_wake_bus),
     .spec_ld_wake_v_i      (spec_ld_fire_c),
     .spec_ld_wake_pd_i     (spec_ld_wake_pd_c),
@@ -709,57 +744,194 @@ module vela_backend #(
     .ham_pred_wake_pid_i   (3'd0),
     .issue_ready_i         (1'b1),
     .hold_valid_i          (1'b0),
-    .hold_idx_i            ({VELA_IQ_W{1'b0}}),
+    .hold_idx_i            ({INT23_W{1'b0}}),
     .hold_is_sta_only_i    (1'b0),
     .replay_valid_i        (1'b0),
     .replay_was_sta_only_i (1'b0),
     .issue_valid_o         (iq3_v),
-    .issue_idx_o           (iq3_idx_unused),
+    .issue_idx_o           (iq3_idx_raw),
     .issue_is_sta_only_o   (iq3_sta_u),
     .issue_is_std_only_o   (iq3_std_u),
     .issue_uop_o           (iq3_uop)
   );
 
-  vela_iq #(
-    .MY_IQ_SEL         (IQ_SEL_MEM),
-    .SERIAL_BARRIER    (1'b1),
-    .COMB_WAKEUP       (IQ_COMB_WAKE),
-    .CFG_PRIO_SCHED    (1'b0),
-    .CFG_STA_STD_SPLIT (CFG_STA_STD_SPLIT)
-  ) u_iq_mem (
-    .clk_i                 (clk_i),
-    .rst_ni                (rst_ni),
-    .flush_i               (flush_global),
-    .br_redir_i            (br_redir_o),
-    .rob_head_i            (rob_head),
-    .sq_empty_i            (sq_empty_i),
-    .block_div_i           (1'b0),
-    .block_br_i            (1'b0),
-    .disp_uop_i            (disp_uop_i),
-    .free_cnt_o            (iq_mem_free_o),
-    .cdb_wb_i              (iq_wake_bus),
-    .spec_ld_wake_v_i      (spec_ld_fire_c),
-    .spec_ld_wake_pd_i     (spec_ld_wake_pd_c),
-    .spec_ld_cancel_i      (spec_ld_cancel_c),
-    .spec_ld_cancel_pd_i   (spec_ld_chk_pd_q),
-    .spec_ld1_wake_v_i     (spec_ld1_fire_c),
-    .spec_ld1_wake_pd_i    (spec_ld1_wake_pd_c),
-    .spec_ld1_cancel_i     (spec_ld1_cancel_c),
-    .spec_ld1_cancel_pd_i  (spec_ld1_chk_pd_q),
-    .ham_pred_wake_v_i     (1'b0),
-    .ham_pred_wake_pid_i   (3'd0),
-    .issue_ready_i         (iqm_rdy),
-    .hold_valid_i          (issm_hold_v),
-    .hold_idx_i            (issm_iq_idx_q),
-    .hold_is_sta_only_i    (issm_sta_only_q),
-    .replay_valid_i        (issm_replay_v),
-    .replay_was_sta_only_i (issm_sta_only_q),
-    .issue_valid_o         (iqm_v),
-    .issue_idx_o           (iqm_idx),
-    .issue_is_sta_only_o   (iqm_is_sta_only),
-    .issue_is_std_only_o   (iqm_is_std_only),
-    .issue_uop_o           (iqm_uop)
-  );
+  generate
+    if (INT23_W == VELA_IQ_W) begin : gen_iq23_eq
+      assign iq_int2_free_o = iq2_free_raw;
+      assign iq_int3_free_o = iq3_free_raw;
+      assign iq2_idx_unused = iq2_idx_raw;
+      assign iq3_idx_unused = iq3_idx_raw;
+    end else begin : gen_iq23_ext
+      assign iq_int2_free_o = {{(VELA_IQ_W-INT23_W){1'b0}}, iq2_free_raw};
+      assign iq_int3_free_o = {{(VELA_IQ_W-INT23_W){1'b0}}, iq3_free_raw};
+      assign iq2_idx_unused = {{(VELA_IQ_W-INT23_W){1'b0}}, iq2_idx_raw};
+      assign iq3_idx_unused = {{(VELA_IQ_W-INT23_W){1'b0}}, iq3_idx_raw};
+    end
+  endgenerate
+
+  // Memory Issue Queue: Unified 2-Port + Dedicated STD (M17D1) OR Legacy Split IQ_MEM + IQ_MEM1
+  generate
+    if (CFG_UNIFIED_MEM_IQ && CFG_DUAL_LSU) begin : gen_iq_mem_unified
+      localparam int U_IDX_W = $clog2(CFG_MEM_IQ_ENTRIES);
+      logic [U_IDX_W-1:0] iqm_idx_u, iqm1_idx_u;
+
+      vela_iq_mem2p #(
+        .MY_IQ_SEL         (IQ_SEL_MEM),
+        .SERIAL_BARRIER    (1'b1),
+        .ENTRIES           (CFG_MEM_IQ_ENTRIES),
+        .IDX_W             (U_IDX_W),
+        .COMB_WAKEUP       (IQ_COMB_WAKE),
+        .CFG_STA_STD_SPLIT (CFG_STA_STD_SPLIT)
+      ) u_iq_mem2p (
+        .clk_i                  (clk_i),
+        .rst_ni                 (rst_ni),
+        .flush_i                (flush_global),
+        .br_redir_i             (br_redir_o),
+        .rob_head_i             (rob_head),
+        .sq_empty_i             (sq_empty_i),
+        .disp_uop_i             (disp_uop_i),
+        .free_cnt_o             (iq_mem_free_o),
+        .cdb_wb_i               (iq_wake_bus),
+        .spec_ld_wake_v_i       (spec_ld_fire_c),
+        .spec_ld_wake_pd_i      (spec_ld_wake_pd_c),
+        .spec_ld_cancel_i       (spec_ld_cancel_c),
+        .spec_ld_cancel_pd_i    (spec_ld_chk_pd_q),
+        .spec_ld1_wake_v_i      (spec_ld1_fire_c),
+        .spec_ld1_wake_pd_i     (spec_ld1_wake_pd_c),
+        .spec_ld1_cancel_i      (spec_ld1_cancel_c),
+        .spec_ld1_cancel_pd_i   (spec_ld1_chk_pd_q),
+        .issue0_ready_i         (iqm_rdy),
+        .hold0_valid_i          (issm_hold_v),
+        .hold0_idx_i            (issm_iq_idx_q[U_IDX_W-1:0]),
+        .hold0_is_sta_only_i    (issm_sta_only_q),
+        .replay0_valid_i        (issm_replay_v),
+        .replay0_was_sta_only_i (issm_sta_only_q),
+        .issue0_valid_o         (iqm_v),
+        .issue0_idx_o           (iqm_idx_u),
+        .issue0_is_sta_only_o   (iqm_is_sta_only),
+        .issue0_uop_o           (iqm_uop),
+        .issue1_ready_i         (iqm1_rdy),
+        .hold1_valid_i          (issm1_hold_v),
+        .hold1_idx_i            (issm1_iq_idx_q[U_IDX_W-1:0]),
+        .replay1_valid_i        (issm1_replay_v),
+        .issue1_valid_o         (iqm1_v),
+        .issue1_idx_o           (iqm1_idx_u),
+        .issue1_uop_o           (iqm1_uop),
+        .std_ready_i            (1'b1),
+        .std_valid_o            (iq_std_v),
+        .std_uop_o              (iq_std_uop)
+      );
+      if (U_IDX_W == MEM_IQ_IDX_W) begin : gen_uidx_eq
+        assign iqm_idx  = iqm_idx_u;
+        assign iqm1_idx = iqm1_idx_u;
+      end else begin : gen_uidx_ext
+        assign iqm_idx  = {{(MEM_IQ_IDX_W-U_IDX_W){1'b0}}, iqm_idx_u};
+        assign iqm1_idx = {{(MEM_IQ_IDX_W-U_IDX_W){1'b0}}, iqm1_idx_u};
+      end
+      assign iqm_is_std_only = 1'b0;
+      assign iq_mem1_free_o  = CFG_MEM_IQ_ENTRIES[VELA_IQ_W:0];
+      assign iqm1_sta_u      = 1'b0;
+      assign iqm1_std_u      = 1'b0;
+    end else begin : gen_iq_mem_split
+      logic [VELA_IQ_W-1:0] iqm_idx_s;
+      vela_iq #(
+        .MY_IQ_SEL         (IQ_SEL_MEM),
+        .SERIAL_BARRIER    (1'b1),
+        .COMB_WAKEUP       (IQ_COMB_WAKE),
+        .CFG_PRIO_SCHED    (1'b0),
+        .CFG_STA_STD_SPLIT (CFG_STA_STD_SPLIT)
+      ) u_iq_mem (
+        .clk_i                 (clk_i),
+        .rst_ni                (rst_ni),
+        .flush_i               (flush_global),
+        .br_redir_i            (br_redir_o),
+        .rob_head_i            (rob_head),
+        .sq_empty_i            (sq_empty_i),
+        .block_div_i           (1'b0),
+        .block_br_i            (1'b0),
+        .disp_uop_i            (disp_uop_i),
+        .free_cnt_o            (iq_mem_free_o),
+        .cdb_wb_i              (iq_wake_bus),
+        .spec_ld_wake_v_i      (spec_ld_fire_c),
+        .spec_ld_wake_pd_i     (spec_ld_wake_pd_c),
+        .spec_ld_cancel_i      (spec_ld_cancel_c),
+        .spec_ld_cancel_pd_i   (spec_ld_chk_pd_q),
+        .spec_ld1_wake_v_i     (spec_ld1_fire_c),
+        .spec_ld1_wake_pd_i    (spec_ld1_wake_pd_c),
+        .spec_ld1_cancel_i     (spec_ld1_cancel_c),
+        .spec_ld1_cancel_pd_i  (spec_ld1_chk_pd_q),
+        .ham_pred_wake_v_i     (1'b0),
+        .ham_pred_wake_pid_i   (3'd0),
+        .issue_ready_i         (iqm_rdy),
+        .hold_valid_i          (issm_hold_v),
+        .hold_idx_i            (issm_iq_idx_q[VELA_IQ_W-1:0]),
+        .hold_is_sta_only_i    (issm_sta_only_q),
+        .replay_valid_i        (issm_replay_v),
+        .replay_was_sta_only_i (issm_sta_only_q),
+        .issue_valid_o         (iqm_v),
+        .issue_idx_o           (iqm_idx_s),
+        .issue_is_sta_only_o   (iqm_is_sta_only),
+        .issue_is_std_only_o   (iqm_is_std_only),
+        .issue_uop_o           (iqm_uop)
+      );
+      assign iqm_idx    = {{(MEM_IQ_IDX_W-VELA_IQ_W){1'b0}}, iqm_idx_s};
+      assign iq_std_v   = 1'b0;
+      assign iq_std_uop = '0;
+
+      // Dedicated Load-Only Issue Queue (IQ_MEM1 -> Port 8 AGU1)
+      if (CFG_DUAL_LSU) begin : gen_iq_mem1
+        logic [VELA_IQ_W-1:0] iqm1_idx_s;
+        vela_iq #(
+          .MY_IQ_SEL         (IQ_SEL_MEM1),
+          .SERIAL_BARRIER    (1'b0),
+          .COMB_WAKEUP       (IQ_COMB_WAKE),
+          .CFG_PRIO_SCHED    (CFG_CONF_PRIO && CFG_DFG_CRIT_V2),
+          .CFG_STA_STD_SPLIT (1'b0)
+        ) u_iq_mem1 (
+          .clk_i                 (clk_i),
+          .rst_ni                (rst_ni),
+          .flush_i               (flush_global),
+          .br_redir_i            (br_redir_o),
+          .rob_head_i            (rob_head),
+          .sq_empty_i            (sq_empty_i),
+          .block_div_i           (1'b0),
+          .block_br_i            (1'b0),
+          .disp_uop_i            (disp_uop_i),
+          .free_cnt_o            (iq_mem1_free_o),
+          .cdb_wb_i              (iq_wake_bus),
+          .spec_ld_wake_v_i      (spec_ld_fire_c),
+          .spec_ld_wake_pd_i     (spec_ld_wake_pd_c),
+          .spec_ld_cancel_i      (spec_ld_cancel_c),
+          .spec_ld_cancel_pd_i   (spec_ld_chk_pd_q),
+          .spec_ld1_wake_v_i     (spec_ld1_fire_c),
+          .spec_ld1_wake_pd_i    (spec_ld1_wake_pd_c),
+          .spec_ld1_cancel_i     (spec_ld1_cancel_c),
+          .spec_ld1_cancel_pd_i  (spec_ld1_chk_pd_q),
+          .ham_pred_wake_v_i     (1'b0),
+          .ham_pred_wake_pid_i   (3'd0),
+          .issue_ready_i         (iqm1_rdy),
+          .hold_valid_i          (issm1_hold_v),
+          .hold_idx_i            (issm1_iq_idx_q[VELA_IQ_W-1:0]),
+          .hold_is_sta_only_i    (1'b0),
+          .replay_valid_i        (issm1_replay_v),
+          .replay_was_sta_only_i (1'b0),
+          .issue_valid_o         (iqm1_v),
+          .issue_idx_o           (iqm1_idx_s),
+          .issue_is_sta_only_o   (iqm1_sta_u),
+          .issue_is_std_only_o   (iqm1_std_u),
+          .issue_uop_o           (iqm1_uop)
+        );
+        assign iqm1_idx = {{(MEM_IQ_IDX_W-VELA_IQ_W){1'b0}}, iqm1_idx_s};
+      end else begin : gen_no_iq_mem1
+        assign iq_mem1_free_o = VELA_IQ_ENTRIES[VELA_IQ_W:0];
+        assign iqm1_v         = 1'b0;
+        assign iqm1_uop       = '0;
+        assign iqm1_idx       = {MEM_IQ_IDX_W{1'b0}};
+        assign iqm1_sta_u     = 1'b0;
+        assign iqm1_std_u     = 1'b0;
+      end
+    end
+  endgenerate
 
   // M5A Floating-Point Issue Queue (16 entries -> FPU0 pipelined + FPU1 non-blocking FDIV/FSQRT)
   generate
@@ -814,61 +986,9 @@ module vela_backend #(
     end
   endgenerate
 
-  // Dedicated Load-Only Issue Queue (IQ_MEM1 -> Port 8 AGU1)
-  generate
-    if (CFG_DUAL_LSU) begin : gen_iq_mem1
-      vela_iq #(
-        .MY_IQ_SEL         (IQ_SEL_MEM1),
-        .SERIAL_BARRIER    (1'b0),
-        .COMB_WAKEUP       (IQ_COMB_WAKE),
-        .CFG_PRIO_SCHED    (CFG_CONF_PRIO && CFG_DFG_CRIT_V2),
-        .CFG_STA_STD_SPLIT (1'b0)
-      ) u_iq_mem1 (
-        .clk_i                 (clk_i),
-        .rst_ni                (rst_ni),
-        .flush_i               (flush_global),
-        .br_redir_i            (br_redir_o),
-        .rob_head_i            (rob_head),
-        .sq_empty_i            (sq_empty_i),
-        .block_div_i           (1'b0),
-        .block_br_i            (1'b0),
-        .disp_uop_i            (disp_uop_i),
-        .free_cnt_o            (iq_mem1_free_o),
-        .cdb_wb_i              (iq_wake_bus),
-        .spec_ld_wake_v_i      (spec_ld_fire_c),
-        .spec_ld_wake_pd_i     (spec_ld_wake_pd_c),
-        .spec_ld_cancel_i      (spec_ld_cancel_c),
-        .spec_ld_cancel_pd_i   (spec_ld_chk_pd_q),
-        .spec_ld1_wake_v_i     (spec_ld1_fire_c),
-        .spec_ld1_wake_pd_i    (spec_ld1_wake_pd_c),
-        .spec_ld1_cancel_i     (spec_ld1_cancel_c),
-        .spec_ld1_cancel_pd_i  (spec_ld1_chk_pd_q),
-        .ham_pred_wake_v_i     (1'b0),
-        .ham_pred_wake_pid_i   (3'd0),
-        .issue_ready_i         (iqm1_rdy),
-        .hold_valid_i          (issm1_hold_v),
-        .hold_idx_i            (issm1_iq_idx_q),
-        .hold_is_sta_only_i    (1'b0),
-        .replay_valid_i        (issm1_replay_v),
-        .replay_was_sta_only_i (1'b0),
-        .issue_valid_o         (iqm1_v),
-        .issue_idx_o           (iqm1_idx),
-        .issue_is_sta_only_o   (iqm1_sta_u),
-        .issue_is_std_only_o   (iqm1_std_u),
-        .issue_uop_o           (iqm1_uop)
-      );
-    end else begin : gen_no_iq_mem1
-      assign iq_mem1_free_o = VELA_IQ_ENTRIES[VELA_IQ_W:0];
-      assign iqm1_v         = 1'b0;
-      assign iqm1_uop       = '0;
-      assign iqm1_idx       = {VELA_IQ_W{1'b0}};
-      assign iqm1_sta_u     = 1'b0;
-      assign iqm1_std_u     = 1'b0;
-    end
-  endgenerate
-
   // M14B RVV 1.0 Vector Issue Queue (IQ_SEL_VEC, Zero-Bubble 1.00 op/cyc Non-Speculative Issue!)
-  assign iqv_rdy = !vpu_busy && !flush_global;
+  // M17D1: Dedicated STD shares VPU scalar rs2/fs1 read ports (0 extra PRF ports, 1-cycle VPU yield on collision)
+  assign iqv_rdy = !vpu_busy && !flush_global && !(CFG_UNIFIED_MEM_IQ && CFG_STA_STD_SPLIT && ex_std_v);
   generate
     if (VELA_ENABLE_RVV) begin : gen_iq_vec
       vela_iq #(
@@ -924,7 +1044,7 @@ module vela_backend #(
 
   // --------------------------------------------------------------------------
   // 2. Dual-Domain Physical Register Files (Int 15R/CDB-W + Compact FP 5R/5W)
-  //    Adds 4 read ports for MOVE_ELIM RVFI observation (disabled with -DVELA_NO_RVFI).
+  //    Simulation adds 4 read ports for MOVE_ELIM RVFI observation (0 gates in RTL coding).
   // --------------------------------------------------------------------------
 `ifdef VELA_NO_RVFI
   localparam int INT_PRF_RP = 15;
@@ -960,7 +1080,8 @@ module vela_backend #(
   assign prf_raddr[11] = exm1_uop.ps1; // AGU1 Load-Only base register
   assign prf_raddr[12] = exm1_uop.ps2; // AGU1 Symmetric CSA-AGU index register
   assign prf_raddr[13] = iqv_uop.ps1;  // VPU-128 scalar Int rs1 (vsetvl*/OPIVX/OPMVX/VLSU base)
-  assign prf_raddr[14] = iqv_uop.ps2;  // VPU-128 scalar Int rs2 (vsetvl/strided vlse/vsse)
+  assign prf_raddr[14] = (CFG_UNIFIED_MEM_IQ && CFG_STA_STD_SPLIT && ex_std_v)
+                         ? ex_std_uop.ps2 : iqv_uop.ps2;  // Shared: M17D1 Dedicated STD rs2 / VPU scalar Int rs2
 `ifdef VELA_NO_RVFI
   assign rob_me_rvfi_data = '0;
 `else
@@ -1001,7 +1122,8 @@ module vela_backend #(
   assign fprf_raddr[1] = exf_uop.ps2;
   assign fprf_raddr[2] = exf_uop.ps3;
   assign fprf_raddr[3] = exm_uop.ps2; // FSW/FSD store data
-  assign fprf_raddr[4] = iqv_uop.ps1; // VPU-128 scalar FP fs1 (OPFVF / vfmv.s.f)
+  assign fprf_raddr[4] = (CFG_UNIFIED_MEM_IQ && CFG_STA_STD_SPLIT && ex_std_v)
+                         ? ex_std_uop.ps2 : iqv_uop.ps1; // Shared: M17D1 Dedicated FP STD rs2 / VPU scalar FP fs1
 
   generate
     if (VELA_ENABLE_FPU) begin : gen_fprf_and_fpu
@@ -1574,6 +1696,16 @@ module vela_backend #(
     mem1_issue_o.br_dep_mask = br_redir_o.valid
                                ? (exm1_uop.br_dep_mask & ~br_redir_o.clear_mask)
                                : exm1_uop.br_dep_mask;
+
+    mem_std_o             = '0;
+    mem_std_o.valid       = CFG_UNIFIED_MEM_IQ && CFG_STA_STD_SPLIT && ex_std_v;
+    mem_std_o.store_val   = (VELA_ENABLE_FPU && (ex_std_uop.rs2_dom == REG_DOM_FP))
+                            ? fprf_rdata[4] : prf_rdata[14];
+    mem_std_o.rob_idx     = ex_std_uop.rob_idx;
+    mem_std_o.sq_idx      = ex_std_uop.sq_idx;
+    mem_std_o.br_dep_mask = br_redir_o.valid
+                            ? (ex_std_uop.br_dep_mask & ~br_redir_o.clear_mask)
+                            : ex_std_uop.br_dep_mask;
   end
 
   // --------------------------------------------------------------------------
@@ -1854,20 +1986,36 @@ module vela_backend #(
     end else if (flush_global) begin
       wb_dig_q <= '0;
     end else begin
-      // Lane 0: Load writeback digest from MemBlock (Port 0 or Port 1)
+      // Lane 0: Load writeback digest from MemBlock (prioritize #1 oldest Load port first!)
       wb_dig_q[0] <= '0;
-      if (mem_wb_i.valid && mem_wb_i.rd_en && (mem_wb_i.rd_dom == REG_DOM_INT) &&
-          (mem_wb_i.arch_rd != 5'd0) && !mem_wb_i.exc_valid) begin
-        wb_dig_q[0].valid   <= 1'b1;
-        wb_dig_q[0].is_load <= 1'b1;
-        wb_dig_q[0].arch_rd <= mem_wb_i.arch_rd;
-        wb_dig_q[0].digest  <= make_runlts_digest(mem_wb_i.data);
-      end else if (mem1_wb_i.valid && mem1_wb_i.rd_en && (mem1_wb_i.rd_dom == REG_DOM_INT) &&
-                   (mem1_wb_i.arch_rd != 5'd0) && !mem1_wb_i.exc_valid) begin
-        wb_dig_q[0].valid   <= 1'b1;
-        wb_dig_q[0].is_load <= 1'b1;
-        wb_dig_q[0].arch_rd <= mem1_wb_i.arch_rd;
-        wb_dig_q[0].digest  <= make_runlts_digest(mem1_wb_i.data);
+      if (CFG_UNIFIED_MEM_IQ) begin
+        if (mem1_wb_i.valid && mem1_wb_i.rd_en && (mem1_wb_i.rd_dom == REG_DOM_INT) &&
+            (mem1_wb_i.arch_rd != 5'd0) && !mem1_wb_i.exc_valid) begin
+          wb_dig_q[0].valid   <= 1'b1;
+          wb_dig_q[0].is_load <= 1'b1;
+          wb_dig_q[0].arch_rd <= mem1_wb_i.arch_rd;
+          wb_dig_q[0].digest  <= make_runlts_digest(mem1_wb_i.data);
+        end else if (mem_wb_i.valid && mem_wb_i.rd_en && (mem_wb_i.rd_dom == REG_DOM_INT) &&
+                     (mem_wb_i.arch_rd != 5'd0) && !mem_wb_i.exc_valid) begin
+          wb_dig_q[0].valid   <= 1'b1;
+          wb_dig_q[0].is_load <= 1'b1;
+          wb_dig_q[0].arch_rd <= mem_wb_i.arch_rd;
+          wb_dig_q[0].digest  <= make_runlts_digest(mem_wb_i.data);
+        end
+      end else begin
+        if (mem_wb_i.valid && mem_wb_i.rd_en && (mem_wb_i.rd_dom == REG_DOM_INT) &&
+            (mem_wb_i.arch_rd != 5'd0) && !mem_wb_i.exc_valid) begin
+          wb_dig_q[0].valid   <= 1'b1;
+          wb_dig_q[0].is_load <= 1'b1;
+          wb_dig_q[0].arch_rd <= mem_wb_i.arch_rd;
+          wb_dig_q[0].digest  <= make_runlts_digest(mem_wb_i.data);
+        end else if (mem1_wb_i.valid && mem1_wb_i.rd_en && (mem1_wb_i.rd_dom == REG_DOM_INT) &&
+                     (mem1_wb_i.arch_rd != 5'd0) && !mem1_wb_i.exc_valid) begin
+          wb_dig_q[0].valid   <= 1'b1;
+          wb_dig_q[0].is_load <= 1'b1;
+          wb_dig_q[0].arch_rd <= mem1_wb_i.arch_rd;
+          wb_dig_q[0].digest  <= make_runlts_digest(mem1_wb_i.data);
+        end
       end
 
       // Lane 1: Highest-priority integer writeback digest from Ports 0..3
@@ -2029,9 +2177,12 @@ module vela_backend #(
     .vpu_wb_rob_idx_i     (vpu_wb.rob_idx),
     .mem_viol_valid_i     (mem_viol_valid_i),
     .mem_viol_rob_idx_i   (mem_viol_rob_idx_i),
+    .std_done_valid_i     (std_done_valid_i),
+    .std_done_rob_idx_i   (std_done_rob_idx_i),
     .mem_replay_o         (mem_replay_o),
     .mem_replay_pc_o      (mem_replay_pc_o),
     .commit_store_o       (commit_store_o),
+    .commit_store_cnt_o   (commit_store_cnt_o),
     .commit_sq_idx_o      (commit_sq_idx_o),
     .commit_load_o        (commit_load_o),
     .commit_load_cnt_o    (commit_load_cnt_o),
@@ -2090,9 +2241,10 @@ module vela_backend #(
   wire unused_be_ok = (^ex_pred_tgt_i[3:1]) ^ (^iq0_uop) ^ (^iq1_uop) ^ (^iq2_uop) ^ (^iq3_uop) ^ (^iqm_uop) ^ (^iqm1_uop) ^ (^iqf_uop) ^ (^iqv_uop) ^
                       (^ex0_uop) ^ (^ex1_uop) ^ (^ex2_uop) ^ (^ex3_uop) ^ (^exm_uop) ^ (^exm1_uop) ^ (^exf_uop) ^
                       iss0_v_q ^ iss1_v_q ^ iss2_v_q ^ iss3_v_q ^ issm_v_q ^ issm1_v_q ^ issf_v_q ^
+                      iq_std_v ^ iss_std_v_q ^ ex_std_v ^ (^iq_std_uop) ^ (^iss_std_uop_q) ^ (^ex_std_uop) ^
                       (^iss0_uop_q) ^ (^iss1_uop_q) ^ (^iss2_uop_q) ^ (^iss3_uop_q) ^ (^issm_uop_q) ^ (^issm1_uop_q) ^ (^issf_uop_q) ^
                       (^iq0_idx_unused) ^ (^iq1_idx_unused) ^ (^iq2_idx_unused) ^ (^iq3_idx_unused) ^ (^iqf_idx_unused) ^ (^iqv_idx_unused) ^
-                      (^iqm_idx) ^ (^iqm1_idx) ^ iqm1_rdy ^ (^issm1_iq_idx_q) ^ issm1_hold_v ^ issm1_replay_v ^
+                      (^iqm_idx) ^ (^iqm1_idx) ^ iqm1_rdy ^ (^issm_iq_idx_q) ^ (^issm1_iq_idx_q) ^ issm1_hold_v ^ issm1_replay_v ^
                       iss1_can_consume ^ issf_can_consume ^ (^rob_me_rvfi_pd) ^ (^rob_me_rvfi_data) ^
                       iq0_sta_u ^ iq0_std_u ^ iq1_sta_u ^ iq1_std_u ^ iqv_sta_u ^ iqv_std_u ^
                       iq2_sta_u ^ iq2_std_u ^ iq3_sta_u ^ iq3_std_u ^ iqm1_sta_u ^ iqm1_std_u ^ iqf_sta_u ^ iqf_std_u ^

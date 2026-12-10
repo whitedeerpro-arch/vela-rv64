@@ -52,8 +52,9 @@ module vela_cpu_top (
   logic        ftq_ready;
   logic        ftq_ifu_valid;
   logic [VELA_FTQ_W-1:0] ftq_ifu_idx;
-  ftq_ifu_req_t ftq_ifu_req;
-  logic        ftq_ifu_pop;
+  ftq_ifu_req_t       ftq_ifu_req;
+  logic               ftq_ifu_pop;
+  ifu_phantom_redir_t ifu_phantom_redir_unused;
 
   logic [4:0]  ibuf_free;
   if_ibuf_pkt_t [VELA_FETCH_W-1:0]  ifu_ibuf_pkt;
@@ -110,6 +111,7 @@ module vela_cpu_top (
   logic       mem_issue_ready;
   cdb_wb_t    mem_wb;
   logic       commit_store;
+  logic [2:0] commit_store_cnt;
   logic [VELA_SQ_W-1:0] commit_sq_idx;
   logic       commit_load;
   logic [2:0] commit_load_cnt;
@@ -120,6 +122,7 @@ module vela_cpu_top (
   logic [VELA_FTQ_W-1:0]      ftq_alloc_idx_unused;
   logic [VELA_PC_HW_W-1:0]    ftq_redir_pc_unused;
   logic [VELA_BPU_META_W-1:0] ftq_redir_meta_unused;
+  logic [VELA_DISPATCH_W-1:0][7:0] disp_pc_idx_unused;
   br_redir_t                br_redir2_unused;
 
   mem_alloc_t [VELA_DISPATCH_W-1:0] mem_alloc;
@@ -130,6 +133,7 @@ module vela_cpu_top (
       mem_alloc[d].is_store    = rn_uop[d].is_store;
       mem_alloc[d].rob_idx     = rn_uop[d].rob_idx;
       mem_alloc[d].br_dep_mask = rn_uop[d].br_dep_mask;
+      mem_alloc[d].pc_idx      = 8'd0;
     end
   end
 
@@ -158,6 +162,7 @@ module vela_cpu_top (
     .bpu_pred_i           (bpu_pred),
     .bpu_ovrd_i           ('0),
     .s3_meta_i            ('0),
+    .ifu_phantom_redir_i  ('0),
     .ftq_ready_o          (ftq_ready),
     .bpu_alloc_idx_o      (ftq_alloc_idx_unused),
     .redir_start_pc_o     (ftq_redir_pc_unused),
@@ -168,6 +173,7 @@ module vela_cpu_top (
     .ifu_req_pop_i        (ftq_ifu_pop),
     .pref_valid_o         (ftq_pref_v_unused),
     .pref_vaddr_o         (ftq_pref_va_unused),
+    .pref_pop_i           (1'b0),
     .ex_ftq_idx_i         (ex_ftq_idx),
     .ex_ftq_off_i         (ex_ftq_off),
     .ex_pc_o              (ex_pc),
@@ -181,6 +187,9 @@ module vela_cpu_top (
     .mem1_ftq_idx_i       (mem1_ftq_idx_unused),
     .mem1_ftq_off_i       (mem1_ftq_off_unused),
     .mem1_pc_o            (mem1_pc_unused),
+    .disp_ftq_idx_i       ('0),
+    .disp_ftq_off_i       ('0),
+    .disp_pc_idx_o        (disp_pc_idx_unused),
     .commit_ftq_pop_cnt_i (commit_ftq_pop_cnt),
     .bpu_train_o          (bpu_train)
   );
@@ -196,6 +205,7 @@ module vela_cpu_top (
     .ftq_req_pop_o    (ftq_ifu_pop),
     .bpu_ovrd_i       ('0),
     .s3_meta_i        ('0),
+    .phantom_redir_o  (ifu_phantom_redir_unused),
     .imem_req_valid_o    (imem_req_valid_o),
     .imem_req_addr_o     (imem_req_addr_o),
     .imem_req_ready_i    (1'b1),
@@ -295,9 +305,11 @@ module vela_cpu_top (
   // Block D & E: 4-Wide OoO Backend & Coherent MemBlock
   // ==========================================================================
   bpu_wb_dig_t [VELA_WB_DIG_PORTS-1:0] wb_dig_unused;
+  mem_std_t                          mem_std_unused;
 
   vela_backend #(
-    .CFG_DUAL_LSU (1'b0)
+    .CFG_DUAL_LSU       (1'b0),
+    .CFG_UNIFIED_MEM_IQ (1'b0)
   ) u_backend (
     .clk_i                (clk_i),
     .rst_ni               (rst_ni),
@@ -334,17 +346,21 @@ module vela_cpu_top (
     .mem1_issue_o         (mem1_issue_unused),
     .mem1_ftq_idx_o       (mem1_ftq_idx_unused),
     .mem1_ftq_off_o       (mem1_ftq_off_unused),
+    .mem_std_o            (mem_std_unused),
     .rob_head_o           (rob_head_unused),
     .mem_issue_ready_i    (mem_issue_ready),
     .mem_wb_i             (mem_wb),
     .mem1_issue_ready_i   (1'b0),
     .mem1_wb_i            ('0),
+    .std_done_valid_i     (1'b0),
+    .std_done_rob_idx_i   ({VELA_ROB_W{1'b0}}),
     .sq_empty_i           (sq_empty),
     .mem_viol_valid_i     (1'b0),
     .mem_viol_rob_idx_i   ({VELA_ROB_W{1'b0}}),
     .mem_replay_o         (mem_replay_unused),
     .mem_replay_pc_o      (mem_replay_pc_unused),
     .commit_store_o       (commit_store),
+    .commit_store_cnt_o   (commit_store_cnt),
     .commit_sq_idx_o      (commit_sq_idx),
     .commit_load_o        (commit_load),
     .commit_load_cnt_o    (commit_load_cnt),
@@ -386,6 +402,7 @@ module vela_cpu_top (
     .issue_i           (mem_issue),
     .issue_ready_o     (mem_issue_ready),
     .commit_store_i    (commit_store),
+    .commit_store_cnt_i(commit_store_cnt),
     .commit_sq_idx_i   (commit_sq_idx),
     .commit_load_i     (commit_load),
     .commit_load_cnt_i (commit_load_cnt),
@@ -405,7 +422,8 @@ module vela_cpu_top (
   );
 
   wire unused_top_ok = rename_ready ^ rename_fire_unused ^ fuse_replay_suppress_unused ^ (^trap_flush) ^ mem_replay_unused ^ (^mem_replay_pc_unused) ^
-                       (^mem_pc_unused) ^ (^mem1_pc_unused) ^ (^mem1_issue_unused) ^ (^rob_head_unused) ^
+                       (^ifu_phantom_redir_unused) ^
+                       (^mem_pc_unused) ^ (^mem1_pc_unused) ^ (^mem1_issue_unused) ^ (^mem_std_unused) ^ (^rob_head_unused) ^ (^disp_pc_idx_unused) ^
                        (^wake_wb_unused) ^ (^stall_cause_unused) ^ (^wb_dig_unused) ^
                        ftq_pref_v_unused ^ (^ftq_pref_va_unused) ^
                        (^ftq_alloc_idx_unused) ^ (^ftq_redir_pc_unused) ^ (^ftq_redir_meta_unused) ^

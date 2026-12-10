@@ -132,13 +132,17 @@ static PredView read_pred(const Vvela_bpu_v2* dut) {
   return unpack_pred(dut->pred_o, 0);
 }
 
+static constexpr int TB_FTQ_ENTRIES = 64;
+static constexpr int TB_FTQ_W       = 6;
+static constexpr uint8_t TB_FTQ_MASK = TB_FTQ_ENTRIES - 1;
+
 static OvrdView read_ovrd(const Vvela_bpu_v2* dut) {
   OvrdView o;
   const WData* w = dut->bpu_ovrd_o;
   o.pred    = unpack_pred(w, 0);
-  o.ftq_idx = static_cast<uint8_t>(get_bits(w, 348, 5));
-  o.is_s3   = get_bits(w, 353, 1) != 0;
-  o.valid   = get_bits(w, 354, 1) != 0;
+  o.ftq_idx = static_cast<uint8_t>(get_bits(w, 348, TB_FTQ_W));
+  o.is_s3   = get_bits(w, 348 + TB_FTQ_W, 1) != 0;
+  o.valid   = get_bits(w, 348 + TB_FTQ_W + 1, 1) != 0;
   return o;
 }
 
@@ -147,23 +151,23 @@ static S3MetaView read_s3_meta(const Vvela_bpu_v2* dut) {
   const WData* w = dut->s3_meta_o;
   for (int i = 0; i < 4; ++i) m.meta.w[i] = w[i];
   m.low_conf = get_bits(w, 128, 1) != 0;
-  m.ftq_idx  = static_cast<uint8_t>(get_bits(w, 129, 5));
-  m.valid    = get_bits(w, 134, 1) != 0;
+  m.ftq_idx  = static_cast<uint8_t>(get_bits(w, 129, TB_FTQ_W));
+  m.valid    = get_bits(w, 129 + TB_FTQ_W, 1) != 0;
   return m;
 }
 
-// Lightweight 32-entry FTQ shadow model (tracks snap_id == ftq_idx and S2/S3 in-place patches)
+// Lightweight 64-entry FTQ shadow model (tracks snap_id == ftq_idx and S2/S3 in-place patches)
 struct FtqSlot {
   bool     valid   = false;
   bool     s3_done = false;
   PredView pred{};
 };
 
-static FtqSlot g_ftq[32];
+static FtqSlot g_ftq[TB_FTQ_ENTRIES];
 static uint8_t g_ftq_tail = 0;
 
 static void ftq_reset() {
-  for (int i = 0; i < 32; ++i) g_ftq[i] = FtqSlot{};
+  for (int i = 0; i < TB_FTQ_ENTRIES; ++i) g_ftq[i] = FtqSlot{};
   g_ftq_tail = 0;
 }
 
@@ -175,9 +179,20 @@ static void clear_inputs(Vvela_bpu_v2* dut) {
   dut->wb_dig_i              = 0;
   dut->train_heavy_mispred_i = 0;
   dut->redir_start_pc_i      = 0;
-  std::memset(dut->redir_meta_i, 0, sizeof(dut->redir_meta_i));
-  std::memset(dut->br_redir_i,   0, sizeof(dut->br_redir_i));
-  std::memset(dut->train_i,      0, sizeof(dut->train_i));
+  std::memset(dut->redir_meta_i,        0, sizeof(dut->redir_meta_i));
+  std::memset(dut->br_redir_i,          0, sizeof(dut->br_redir_i));
+  std::memset(dut->ifu_phantom_redir_i, 0, sizeof(dut->ifu_phantom_redir_i));
+  std::memset(dut->train_i,             0, sizeof(dut->train_i));
+}
+
+static void set_phantom_redir(Vvela_bpu_v2* dut, bool valid, uint8_t ftq_idx,
+                              uint64_t start_pc_hw, uint64_t fall_pc_hw) {
+  std::memset(dut->ifu_phantom_redir_i, 0, sizeof(dut->ifu_phantom_redir_i));
+  if (!valid) return;
+  set_bits(dut->ifu_phantom_redir_i, 0,  38, fall_pc_hw);
+  set_bits(dut->ifu_phantom_redir_i, 38, 38, start_pc_hw);
+  set_bits(dut->ifu_phantom_redir_i, 76, 6,  ftq_idx & 0x3Fu);
+  set_bits(dut->ifu_phantom_redir_i, 82, 1,  1);
 }
 
 static void set_wb_dig(Vvela_bpu_v2* dut, int port, bool valid, bool is_load,
@@ -212,9 +227,9 @@ static void set_train(Vvela_bpu_v2* dut, bool valid, uint64_t start_pc_hw,
 }
 
 static constexpr int TB_ROB_W     = 8;
-static constexpr int TB_BR_MASK_W = 24;
+static constexpr int TB_BR_MASK_W = 32;
 static constexpr int TB_BR_ID_W   = 5;
-static constexpr int O_REDIR_MIS  = 77 + TB_ROB_W + 2 * TB_BR_MASK_W + TB_BR_ID_W;
+static constexpr int O_REDIR_MIS  = 72 + TB_FTQ_W + TB_ROB_W + 2 * TB_BR_MASK_W + TB_BR_ID_W;
 static constexpr int O_REDIR_VAL  = O_REDIR_MIS + 1;
 
 static void set_redir(Vvela_bpu_v2* dut, bool valid, bool mispred,
@@ -230,7 +245,7 @@ static void set_redir(Vvela_bpu_v2* dut, bool valid, bool mispred,
   set_bits(dut->br_redir_i, 65,          3,  cfi_type);
   set_bits(dut->br_redir_i, 68,          1,  is_rvc ? 1 : 0);
   set_bits(dut->br_redir_i, 69,          3,  ftq_off);
-  set_bits(dut->br_redir_i, 72,          5,  ftq_idx & 0x1Fu);
+  set_bits(dut->br_redir_i, 72,          TB_FTQ_W, ftq_idx & TB_FTQ_MASK);
   set_bits(dut->br_redir_i, O_REDIR_MIS, 1,  mispred ? 1 : 0);
   set_bits(dut->br_redir_i, O_REDIR_VAL, 1,  1);
   dut->redir_start_pc_i = start_pc_hw;
@@ -263,12 +278,12 @@ static void tick(Vvela_bpu_v2* dut) {
       g_ftq[ov.ftq_idx].valid = true;
       g_ftq[ov.ftq_idx].pred  = ov.pred;
       if (ov.is_s3) g_ftq[ov.ftq_idx].s3_done = true;
-      g_ftq_tail = static_cast<uint8_t>((ov.ftq_idx + 1u) & 31u);
+      g_ftq_tail = static_cast<uint8_t>((ov.ftq_idx + 1u) & TB_FTQ_MASK);
     } else if (p.valid && ftq_rdy) {
       g_ftq[g_ftq_tail].valid   = true;
       g_ftq[g_ftq_tail].pred    = p;
       g_ftq[g_ftq_tail].s3_done = (TB_CFG_OVER_PIPE == 0);
-      g_ftq_tail = static_cast<uint8_t>((g_ftq_tail + 1u) & 31u);
+      g_ftq_tail = static_cast<uint8_t>((g_ftq_tail + 1u) & TB_FTQ_MASK);
     }
     if (s3m.valid) {
       g_ftq[s3m.ftq_idx].pred.meta     = s3m.meta;
@@ -466,12 +481,12 @@ static void test_overriding_pipeline(Vvela_bpu_v2* dut) {
 
 #if TB_CFG_OVER_PIPE
   // Exact +1-cycle S2 Override Test:
-  // Populate 80 distinct blocks into Main FTB & uFTB so Block 0 is evicted from uFTB (32 or 64 ent)
-  // while STILL resident in Main FTB (1024 or 2048 ent)!
+  // Populate 640 distinct blocks into Main FTB & uFTB so Block 0 is evicted from uFTB
+  // (32/64E FA or 256/512E 4-Way SA) while STILL resident in Main FTB (>= 256 sets x 4 ways = 1024E)!
   const uint64_t EV_BASE = 0x80004000ULL;
   const uint64_t EV_TGT0 = 0x80008000ULL;
   reset_dut(dut, EV_BASE);
-  for (int i = 0; i < 80; ++i) {
+  for (int i = 0; i < 640; ++i) {
     uint64_t blk = EV_BASE + static_cast<uint64_t>(i) * 16ULL;
     uint64_t tgt = (i == 0) ? EV_TGT0 : (blk + 16ULL);
     Meta128 dummy{};
@@ -826,6 +841,69 @@ static void test_whole_rf_runlts(Vvela_bpu_v2* dut) {
   check_cond("RUNLTS PC confidence gate prevents control-flow degradation (>95%)", cf_acc > 95.0);
 }
 
+// ============================================================================
+// TEST 6: M18 IFU Phantom-Branch Guard Recovery & uFTB/FTB Invalidation
+// ============================================================================
+static void test_phantom_branch_recovery(Vvela_bpu_v2* dut) {
+  std::printf("\n[TEST 6] IFU Phantom-Branch Guard (redirect + uFTB/FTB invalidation)\n");
+  reset_dut(dut, 0x80009000ULL);
+
+  const uint64_t PC_PH   = 0x80009000ULL;
+  const uint64_t PC_BAD  = 0x800302E0ULL;
+  const uint64_t PC_FALL = 0x80009010ULL;
+
+  // Train a taken branch at PC_PH -> PC_BAD so both uFTB & Main FTB predict taken
+  for (int i = 0; i < 4; ++i) {
+    dut->flush_i    = 1;
+    dut->flush_pc_i = PC_PH;
+    tick(dut);
+    clear_inputs(dut);
+    run_block_step(dut, PC_PH, 2, CFI_JAL, true, PC_BAD);
+  }
+
+  // Verify S1 predicts taken -> PC_BAD before phantom recovery
+  dut->flush_i    = 1;
+  dut->flush_pc_i = PC_PH;
+  tick(dut);
+  clear_inputs(dut);
+  dut->eval();
+  PredView before = read_pred(dut);
+  uint8_t ph_idx  = g_ftq_tail;
+  check_cond("Before phantom guard, S1 predicts taken to PC_BAD",
+             before.valid && before.taken_any && (before.next_pc_hw == (PC_BAD >> 1)));
+
+  // Advance 1 cycle (block enters S2), then fire IFU phantom redirect for ph_idx
+  tick(dut);
+  clear_inputs(dut);
+  dut->ftq_ready_i = 0; // FTQ suppresses enqueue during phantom redirect
+  set_phantom_redir(dut, true, ph_idx, PC_PH >> 1, PC_FALL >> 1);
+  tick(dut);
+  clear_inputs(dut);
+  dut->eval();
+
+  // Immediately after phantom redirect, PC must be PC_FALL and S2/S3 flushed (no override)
+  PredView after_redir = read_pred(dut);
+  OvrdView after_ovrd  = read_ovrd(dut);
+  check_cond("After phantom redirect, BPU fetches PC_FALL with S2/S3 flushed",
+             after_redir.valid && (after_redir.start_pc_hw == (PC_FALL >> 1)) && !after_ovrd.valid);
+
+  // Re-visit PC_PH: BOTH uFTB (S1) and Main FTB (S2) must have been invalidated -> predict NOT taken!
+  dut->flush_i    = 1;
+  dut->flush_pc_i = PC_PH;
+  tick(dut);
+  clear_inputs(dut);
+  dut->eval();
+  PredView revisit_s1 = read_pred(dut);
+  check_cond("Revisit PC_PH after invalidation: S1 predicts fall-through (not taken)",
+             revisit_s1.valid && !revisit_s1.taken_any && (revisit_s1.next_pc_hw == (PC_FALL >> 1)));
+  tick(dut);
+  clear_inputs(dut);
+  dut->eval();
+  OvrdView revisit_s2 = read_ovrd(dut);
+  check_cond("Revisit PC_PH after invalidation: S2 does NOT override to phantom target",
+             !revisit_s2.valid);
+}
+
 int main(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
   auto* dut = new Vvela_bpu_v2();
@@ -838,6 +916,7 @@ int main(int argc, char** argv) {
   test_long_history(dut);
   test_polymorphic_ittage(dut);
   test_whole_rf_runlts(dut);
+  test_phantom_branch_recovery(dut);
 
   delete dut;
   if (g_failures != 0) {

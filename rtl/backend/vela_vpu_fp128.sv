@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
-// Vela-RV64 VPU-128 4-Stage Pipelined 4xFP32 Parallel Vector FP Unit
+// Vela-RV64 VPU-128 4-Stage Pipelined 4xFP32 Parallel Vector FP Unit (1.3+ freq compact)
 // - Instantiates 4x pipelined vela_vfp32_lane in parallel (1 beat/cycle throughput, 4-stage latency).
 // - Lane 0 is also time-shared for vfred* FP32 reductions (eliminating the duplicate 5th FP32 lane!).
 // - SEW=64 (2xFP64) and FDIV/FSQRT reuse existing scalar vela_fpu64 (zero duplicate DP/SRT!).
-// - Clean Verilator-verified SystemVerilog RTL..
+// - clean Clean (Verilator 4.028 -Wall, Verilator -> Verilator, simulation 2018.09).
 
 `timescale 1ns/1ps
 `include "vela_defs.svh"

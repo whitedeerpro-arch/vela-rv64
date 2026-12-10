@@ -58,30 +58,30 @@ Vela-RV64 is parameterized around master superscalar width **`VELA_W = 4`** (`4`
 
 ### 3.1 Zero-Startup-Bubble 3-Stage Overriding Frontier BPU (`vela_bpu_v2`)
 
-The default flagship predictor (`CFG_BPU_64K = 1`, `~64 KB` architectural storage; compact `~32 KB` mode via `CFG_BPU_64K = 0`) predicts 16-byte fetch blocks with up to **2 branch slots per block** (`slot0`: conditional branch; `slot1`: tail branch/jump/indirect jump) to eliminate multi-branch fetch bubbles:
+The default `v2.0` predictor (`~174 KB` architectural storage; compact `~114 KB` option via `CFG_BPU_UFTB_SETS=64, CFG_BPU_FTB_SETS=1024`) predicts 16-byte fetch blocks with up to **2 branch slots per block** (`slot0`: conditional branch; `slot1`: tail branch/jump/indirect jump) to eliminate multi-branch fetch bubbles:
 
 - **Stage 1 (`B0`, 0-bubble)**:
-  - `64`-entry fully-associative 2-slot **`uFTB`** (`32`-entry in compact mode), 100% isomorphic with the Main FTB and managed with Tree-PLRU.
+  - `512`-entry (`128 sets × 4 ways`, Tree-PLRU; `256`-entry compact) 4-way set-associative 2-slot **`uFTB`** with bijective XOR-folded set+16-bit tag hashing (`set = p[SET_W+2:3] ^ p[2:0]`, `tag = {p[2:0], p[SET_W+3 +: 13] ^ p[37:26]}`), replacing the legacy 64E FA CAM.
   - `32`-entry **Return Address Stack (`RAS`)** with speculative pointer checkpointing.
   - Issues fetch targets directly into the FTQ on cycle 0, eliminating redirect startup bubbles.
 - **Stage 2 (`B1`, +1-cycle in-place override)**:
-  - `2048`-entry (`512 sets × 4 ways`, Tree-PLRU; `1024`-entry compact) 2-slot **Main FTB** with 12-bit tags.
-  - `8192 × 2b` (`4096 × 2b` compact) **Base Bimodal** predictor.
-  - **6-Table Geometric `TAGE`** (`L = {6, 16, 36, 80, 160, 320}`, `1024` entries/table [`512` compact], 11-bit tags, 3-bit signed counters, 2-bit useful counters, `USE_ALT_ON_NA`).
-  - `64`-entry (`32` compact) **Loop Predictor** with speculative iteration tracking and resync.
+  - `8192`-entry (`2048 sets × 4 ways`, Tree-PLRU; `4096`-entry compact) 2-slot **Main FTB** with 16-bit bijective XOR-folded tags (zero aliasing across a 256 MB contiguous code window and uniform set utilization on aligned code).
+  - `16384 × 2b` **Base Bimodal** predictor.
+  - **8-Table Geometric `TAGE`** (`L = {4, 9, 18, 36, 72, 144, 240, 320}`, `2048` entries/table, 12-bit tags, 3-bit signed counters, 2-bit useful counters, 16-entry `use_alt_on_na` table, length-scaled PHR folding, PC salting, and zero-bubble Silent-GHR forwarding on NT S1/S2 GHR-only mismatches).
+  - `64`-entry **Loop Predictor** with speculative iteration tracking and resync.
 - **Stage 3 (`B2`, +2-cycle in-place override & final metadata completion)**:
-  - **12-Table Multiperspective Hashed Perceptron (`MP-Perceptron`)**: `512 × 6b` signed weights per table (`256 × 6b` compact) spanning orthogonal history views: `BIAS+GH4`, `GH12/24/48/96/180`, `PATH (24×8b)`, `BLURRY_PATH (16×8b)`, `LHT (256×16b)`, `IMLI (8b)`, `MODHIST (32×16b)`, and `RECENCY (8×10b MRU)`.
+  - **12-Table Multiperspective Hashed Perceptron (`MP-Perceptron`)**: `512 × 6b` signed weights per table, confidence-gated against strong TAGE predictions (`CFG_BPU_SC_GATE = 1`).
   - **Whole-RF `RUNLTS` Data-Aware Perspective**: Consumes low-width flopped writeback digests (`2 × 12b`) tapped from the CDB (zero extra PRF read ports) to maintain a live `32 × 12b` register-file digest + 4-write sequence hash + ABI register summary, indexing two `1024 × 6b` signed tables gated by `64 × 4b` per-PC confidence counters.
-  - **Online Meta-Weighted SGD Fusion**: Dynamically weights TAGE provider confidence against the MP-Perceptron and RUNLTS sums using `6 × 6b` online meta-weights and an adaptive training threshold `theta`.
-  - **4-Table Geometric `ITTAGE`**: `4 × 128` entries (`4 × 64` compact), `L = {0, 4, 12, 28}`, 10-bit tags, covering `CFI_IND` and `CFI_ICALL`.
-  - **Low-Confidence Tagging**: Marks weak predictions (`pred_o.low_conf`) to guide backend issue priority (`CFG_CONF_PRIO`) and decode-stage hammock predication (`CFG_OP_HAMMOCK_PRED`).
-- **Lossless Recovery**: A `32`-entry internal snapshot table (1:1 bijection with FTQ entries via `meta[4:0]`) restores the full `320`-bit GHR, `24`-bit PHR, and `5`-bit RAS top-of-stack in a single cycle on misprediction or stage override.
+  - **Online Meta-Weighted SGD Fusion** and **6-Table Geometric `ITTAGE`** (`6 × 256` entries, `L = {0, 4, 12, 28, 64, 128}`, 12-bit tags, covering `CFI_IND` and `CFI_ICALL`).
+  - **Low-Confidence Tagging**: Marks weak predictions (`pred_o.low_conf`) to guide backend issue priority (`CFG_CONF_PRIO`), FDIP throttling, and decode-stage hammock predication (`CFG_OP_HAMMOCK_PRED`).
+- **Lossless Recovery**: A `64`-entry internal snapshot table (1:1 bijection with the 64-entry FTQ via `{meta[122], meta[4:0]}`) restores the full `320`-bit GHR, `24`-bit PHR, and `5`-bit RAS top-of-stack in a single cycle on misprediction, stage override, or IFU phantom-branch recovery.
 
-### 3.2 FTQ, Unaligned Fetch & Instruction Buffer (`vela_ftq`, `vela_ifu`, `vela_ibuf`)
+### 3.2 FTQ, Unaligned Fetch, IFU Phantom-Branch Guard & Instruction Buffer (`vela_ftq`, `vela_ifu`, `vela_ibuf`)
 
-- **Fetch Target Queue (`32` entries)**: Decouples BPU prediction from I$ fetch and drives Fetch-Directed Instruction Prefetching (`CFG_ICACHE_FDIP = 1`).
-- **Unaligned 16-Byte Fetch (`CFG_UNALIGNED_FETCH = 1`)**: Extracts any 16-byte aligned or unaligned window within a 64-byte cache line using a dual-bank rotation network without extra tag/data capacity, eliminating fetch truncation after taken branches to odd cacheline offsets.
-- **RVC Parallel Gather & IBuf Bypass**: Up to `8` instructions/cycle (`CFG_IFU_ENQ_W = 8`) are gathered across mixed 16-bit RVC / 32-bit instructions into a `32`-entry Instruction Buffer (`CFG_IBUF_PTR_W = 5`) with Partial-Merge Bypass (`CFG_IBUF_BYPASS = 1`) so cold-start bursts stream directly into Decode.
+- **Lean Split Fetch Target Queue (`64` entries)**: Splits `pc_q`, `ifu_q`, and `meta_q` to decouple BPU prediction from I$ fetch and drives **Decoupled `FDIP v2`** (`CFG_FDIP_V2 = 1`: independent 16-block lookahead pointer `pref_q`, line deduplication, low-confidence throttling, and dedicated I-TLB Port 1 translation).
+- **IFU Predecode Phantom-Branch Guard**: Every 16B fetch line undergoes exact RV64GC 16b/32b CFI predecode in `vela_ifu`. If a partial-tag FTB/uFTB false hit predicts `pred_taken = 1` on a non-CFI instruction, an unaligned mid-instruction halfword, or a mismatched RVC/32b length, `vela_ifu` suppresses packet valid bits in parallel, patches the block in place to fall through, and emits `ifu_phantom_redir_t` for 1-cycle zero-backend-flush recovery plus immediate uFTB/Main FTB entry invalidation.
+- **Unaligned 16-Byte Fetch (`CFG_UNALIGNED_FETCH = 1`) & `4-MSHR CWF` L1 I$**: Extracts any 16-byte aligned or unaligned window within a 64-byte cache line; L1 I$ supports `4` non-blocking MSHRs with Critical-Word-First early fill and parallel odd/even refills.
+- **RVC Parallel Gather & IBuf Bypass**: Up to `8` instructions/cycle (`CFG_IFU_ENQ_W = 8`) are gathered across mixed 16-bit RVC / 32-bit instructions into a `32`-entry Instruction Buffer (`CFG_IBUF_PTR_W = 5`) with Partial-Merge Bypass (`CFG_IBUF_BYPASS = 1`).
 
 ---
 
@@ -129,9 +129,9 @@ A `4`-entry Decoupling Queue (`CFG_RN_DP_DECOUPLE = 1`, `CFG_DQ_DEPTH = 4`) abso
 
 ### 5.1 Issue Queues, PRF, ROB & Execution Port Map
 
-- **Reorder Buffer (`vela_rob`)**: `192` entries, up to `4`-wide in-order retirement, precise trap/interrupt handling, dual-domain PRF reclaim, `mstatus.FS/VS` dirty tracking, `4`-slot non-speculative vector safety frontier (`vpu_safe_rob_o`), and `4`-wide RVFI observation port (`rvfi_o`).
+- **Reorder Buffer (`vela_rob`)**: `192` entries, up to `4`-wide in-order retirement (including **up to `4` stores committed/cycle**), precise trap/interrupt handling, dual-domain PRF reclaim, `mstatus.FS/VS` dirty tracking, `4`-slot non-speculative vector safety frontier (`vpu_safe_rob_o`), and `4`-wide RVFI observation port (`rvfi_o`).
 - **Physical Register Files (`vela_prf`)**: `224 × 64b` Integer PRF + `160 × 64b` FP PRF (canonical NaN-boxed 64-bit representation).
-- **Split Issue Queues (`vela_iq`)**: `7` out-of-order queues of `24` entries each (`IQ_INT0..3`, `IQ_MEM`, `IQ_MEM1`, `IQ_FP` = `168` OoO slots) plus commit-ordered `IQ_VEC`, featuring age-matrix oldest-first selection (`vela_age_select`), `2`-stage pipelined issue (`CFG_PIPE_ISSUE = 2`) with speculative early wakeup & 1-slot IQ replay, `SERIAL_BARRIER` ordering, and anti-starvation low-confidence branch priority (`CFG_CONF_PRIO = 1`).
+- **Issue Queues (`vela_iq`, `vela_iq_mem2p`)**: `4 × 24E` symmetric Int IQs (`IQ_INT0..3`) + **Unified `40E` 2-Port Load/Store IQ (`vela_iq_mem2p`)** with Load-First bank-de-resonating dual selection and **zero-PRF-port dedicated STD channel** + `24E` FP IQ + commit-ordered `IQ_VEC`, all utilizing $O(\log N)$ parallel reduction trees (`vela_age_select`), `2`-stage pipelined issue (`CFG_PIPE_ISSUE = 2`) with speculative early wakeup & 1-slot IQ replay, `SERIAL_BARRIER` ordering, and anti-starvation low-confidence branch priority (`CFG_CONF_PRIO = 1`).
 
 | Port | Issue Queue | Execution Units | CDB Channel |
 |---|---|---|---|
@@ -185,7 +185,7 @@ Vela-RV64 adopts an **in-core Fixed-128b SIMD+Mask engine behind a thin RVV 1.0 
 
 - **Queues**: `64`-entry Load Queue (`LQ`) and `64`-entry Store Queue (`SQ`) (`VELA_DC_TAG_W = 7`).
 - **Dual-Port Execution (`CFG_DUAL_LSU = 1`)**: `AGU0` (`LD/ST/AMO/HLV/HSV`) and `AGU1` (dedicated `LD1/FP-LD1`), both equipped with 3:2 CSA scaled-indexed adders, dual D-TLB ports, dual 64-bit fast Store-to-Load Forwarding (`CFG_STLF_FAST = 1`), and dual speculative Load-Hit early wakeup (`CFG_SPEC_LD_WAKE = 1`) with same-cycle poison-free cancellation on miss/conflict.
-- **Memory Disambiguation & Drain**: Speculative load issue guarded by a `256 × 2b` 1-Strike Memory Dependence Predictor (`CFG_MEM_SPEC_LD = 1`), pipelined `1.0 ST/cyc` SQ drain (`CFG_PIPE_ST_DRAIN = 1`), and Load-priority arbitration with cross-bank Store/Load concurrency (`CFG_LD_PRIO_DRAIN = 1`).
+- **Memory Disambiguation & Drain**: Classic **Store Sets MDP** (`CFG_STORE_SETS = 1`: `256 × 6b` SSIT + `32 × 7b` LFST + cyclic clear epoch + zero-FF 4×8b dispatch PC lookup in `vela_ftq`), **8-slot non-blocking store drain** (`CFG_NONBLOCK_ST_DRAIN = 1`: 6 steady-state / 8 high-watermark slots with strict same-line ordering and 4-store/cycle retire), **secondary write-combining across in-flight MSHRs** (`CFG_WC_MSHR = 1`), and Load-priority arbitration (`CFG_LD_PRIO_DRAIN = 1`).
 
 ### 6.2 64 KB True VIPT L1 I$ & L1 D$ with 1-Bit Color Anti-Aliasing (`vela_icache`, `vela_dcache`, `vela_l1d_berti`)
 
@@ -196,19 +196,19 @@ At `64 KB` (`128 sets × 8 ways × 64B line`), the 7-bit set index `VA[12:6]` cr
 - **Dirty-Set Skip Scan (`FL_SCAN`)**: Cache flush operations skip clean sets directly rather than scanning all 128×8 ways blindly.
 - **L1 D$ Banking, MSHRs & Prefetching**:
   - **8-Bank XOR Interleaving (`CFG_L1D_8BANK_XOR = 1`)**: Pure-VA bank hashing (`VA[8:6] ^ VA[11:9]`) across 8 single-ported banks plus same-DW broadcast for dual-port load hits.
-  - **8 Non-Blocking MSHRs (`VELA_DCACHE_MSHR_NUM = 8`)**: Supports hit-under-miss, miss-under-miss, and same-line secondary miss coalescing (`CFG_MSHR_COALESCE = 1`).
-  - **Closed-Loop 4-Stage `Berti v6` Prefetcher (`CFG_L1D_BERTI = 1`, `CFG_BERTI_V6 = 1`)**: 16-entry one-hot local-delta prefetcher using 4×1-bit closed-loop feedback pulses from L1 D$ (`dem_miss`, `pref_useful`, `pref_doa`, `pref_red`), hot-L1 quiet windows, accuracy throttling, and MSHR watermark gating (`mshr_pref_ok`).
+  - **8 Non-Blocking MSHRs (`VELA_DCACHE_MSHR_NUM = 8`)**: Supports hit-under-miss, miss-under-miss, same-line secondary miss coalescing (`CFG_MSHR_COALESCE = 1`), secondary write-combining (`CFG_WC_MSHR = 1`), 1-cycle 8-bank parallel fill/evict (`CFG_DC_FAST_FILL = 1`), CWF early wakeup, and prefetch-to-demand promotion.
+  - **Closed-Loop `Berti v7` Prefetcher (`CFG_L1D_BERTI = 1`, `CFG_BERTI_V7 = 1`)**: VA-color-aware 32E PC / 16E PQ / 32E RPF local-delta prefetcher with dual-LSU training, Degree-4 issue, 4×1-bit closed-loop L1D feedback, hot-L1 quiet windows, and MSHR watermark gating.
 
 ### 6.3 512 KB Coherence-Ready Unified L2 Cache (`vela_l2cache`)
 
-- **Geometry**: `512 KB` (`1024 sets × 8 ways × 64B line`, configurable `128 KB .. 1 MB` via `CFG_L2_SETS`), `4`-cycle hit latency (`CFG_L2_HIT_LAT = 4`), `8` MSHRs (`CFG_L2_MSHR_NUM = 8`, matched 1:1 with L1 D$).
-- **Replacement & Prefetch**: Prefetch-Aware **`DRRIP`** (`CFG_L2_DRRIP = 1`) protecting hot working sets from streaming thrash, paired with a Best-Offset Prefetcher (**`BOP`**, `CFG_L2_BOP = 1`).
+- **Geometry**: `512 KB` (`1024 sets × 8 ways × 64B line`, configurable `128 KB .. 1 MB` via `CFG_L2_SETS`), `4`-cycle hit latency (`CFG_L2_HIT_LAT = 4`), **`12` MSHRs** (`CFG_L2_MSHR_NUM = 12`, matched to `8` L1 D$ + `4` L1 I$).
+- **Replacement & Prefetch**: Prefetch-Aware **`DRRIP`** (`CFG_L2_DRRIP = 1`) paired with **Timely `BOP v2`** (`CFG_L2_BOP_V2 = 1`: fill-completion RR updates, 128-entry bijective XOR-RR, 16-offset dual scoring, 4E deduplicated degree-2 PQ, and zero-HOL prefetch-to-demand promotion).
 - **Coherence-Ready Hooks**: Per-line 2-bit **MESI** state, L1 I$/D$ snoop filter with back-invalidation port (`l1_backinv_o`), and an external snoop/probe request-response interface (`l2_snoop_req_t` / `l2_snoop_rsp_t`) ready for future multi-core coherence integration.
 
-### 6.4 MMU & Two-Stage `Sv39 / Sv39x4` PTW (`vela_tlb`, `vela_stlb`, `vela_ptw_sv39`)
+### 6.4 MMU & Two-Stage `Sv39 / Sv39x4` PTW with Hardware `PWC` (`vela_tlb`, `vela_stlb`, `vela_ptw_sv39`)
 
 - `32`-entry I-TLB, `64`-entry dual-port D-TLB, and `256`-entry (`64 sets × 4 ways`) unified L2 Shared TLB (`vela_stlb`), all tagged with `16`-bit ASID + `14`-bit VMID and supporting `4 KiB`, `2 MiB`, and `1 GiB` pages.
-- Hardware 3-level `Sv39` and two-dimensional nested `Sv39x4` page-table walker (`41`-bit GPA, `16 KiB` aligned Stage-2 root table, exact `fault_gpa` reporting for `htval/mtval2`).
+- Hardware 3-level `Sv39` and two-dimensional nested `Sv39x4` page-table walker equipped with a **Dual-Stage Page Walk Cache (`CFG_PTW_PWC = 1`: `16E` Stage-1 + `16E` Stage-2)** with full ASID/VMID/V-mode tagging and exact `SFENCE.VMA / HFENCE.VVMA / HFENCE.GVMA` invalidation.
 
 ---
 

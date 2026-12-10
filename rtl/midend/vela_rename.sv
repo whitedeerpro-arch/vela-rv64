@@ -16,6 +16,7 @@ module vela_rename #(
   parameter bit CFG_CONF_PRIO      = 1'b0,
   parameter bit CFG_DFG_CRIT_V2    = 1'b0,
   parameter bit CFG_DUAL_LSU         = 1'b1,
+  parameter bit CFG_UNIFIED_MEM_IQ   = 1'b0,
   parameter bit CFG_RN_DP_DECOUPLE   = 1'b0,
   parameter int CFG_DQ_DEPTH         = 2,
   parameter bit CFG_AFFINE_RENAME    = 1'b0,
@@ -82,7 +83,7 @@ module vela_rename #(
   output logic     [5:0]                          stall_cause_o
 );
   // --------------------------------------------------------------------------
-  // 1. Architectural & Speculative State (Flat packed arrays)
+  // 1. Architectural & Speculative State (Packed arrays for clean tooling/Verilator)
   // --------------------------------------------------------------------------
   logic [VELA_ARCH_REGS-1:0][VELA_PRF_W-1:0]  spec_rat_q, spec_rat_d;
   logic [VELA_ARCH_REGS-1:0][VELA_PRF_W-1:0]  comm_rat_q, comm_rat_d;
@@ -305,8 +306,8 @@ module vela_rename #(
 
   // --------------------------------------------------------------------------
   // 1b. Pass 0: Isolated 4-Slot Affine Translation Engine (CFG_AFFINE_RENAME)
-  //     Separated into small constant-indexed comb/seq blocks with zero
-  //     overhead when CFG_AFFINE_RENAME=0.
+  //     Separated into small constant-indexed comb/seq blocks for fast tooling
+  //     proc elaboration & zero area overhead when CFG_AFFINE_RENAME=0.
   // --------------------------------------------------------------------------
   generate
     if (CFG_AFFINE_RENAME) begin : gen_affine_rename
@@ -634,7 +635,7 @@ module vela_rename #(
               cur_rat_nz[dec_uop_i[i].rd] = !is_zi_pre[i];
             end
 
-            // Constant-indexed slot updates (zero dynamic part-selects)
+            // Constant-indexed slot updates (zero dynamic part-selects in tooling/tooling!)
             for (int s = 0; s < AFF_N; s++) begin
               if (mark_u[s]) au[s] = 1'b1;
               if (wr_slot && (s[1:0] == wr_idx)) begin
@@ -989,8 +990,8 @@ module vela_rename #(
         if (!dec_uop_i[i].exc_valid && !dec_uop_i[i].any_alu && !is_zi && !is_me_eff &&
             !(CFG_DUAL_BRU && (dec_uop_i[i].fu_cat == FU_BRU) &&
               (dec_uop_i[i].fused_type != FUSE_ADDI_BR) && !lane_aff_br_en_c[i] &&
-              (dec_uop_i[i].ham_op == HAM_NONE)) &&
-            !(CFG_DUAL_LSU && (dec_uop_i[i].iq_sel == IQ_SEL_MEM) &&
+              (dec_uop_i[i].ham_op == HAM_NONE) && (dec_uop_i[i].dfg_op != DFG_ALU_BR)) &&
+            !(CFG_DUAL_LSU && !CFG_UNIFIED_MEM_IQ && (dec_uop_i[i].iq_sel == IQ_SEL_MEM) &&
               dec_uop_i[i].is_load && !dec_uop_i[i].is_serial)) begin
           case (dec_uop_i[i].iq_sel)
             IQ_SEL_INT0: begin
@@ -1026,7 +1027,7 @@ module vela_rename #(
 
     // Pass 1c: Dynamic Dual-LSU Load Balancing across IQ_MEM (AGU0) and IQ_MEM1 (AGU1 Load-Only)
     // Prefer IQ_MEM1 on ties so Stores/AMOs on AGU0 never head-of-line block independent Loads!
-    if (CFG_DUAL_LSU) begin
+    if (CFG_DUAL_LSU && !CFG_UNIFIED_MEM_IQ) begin
       for (int i = 0; i < VELA_RENAME_W; i++) begin
         if (dec_uop_i[i].valid && !dec_uop_i[i].exc_valid &&
             (dec_uop_i[i].iq_sel == IQ_SEL_MEM) && dec_uop_i[i].is_load && !dec_uop_i[i].is_serial) begin
@@ -1049,7 +1050,7 @@ module vela_rename #(
         if (dec_uop_i[i].valid && !dec_uop_i[i].exc_valid && !dec_uop_i[i].any_alu &&
             !lane_zero_idiom[i] && !lane_move_elim[i] && (dec_uop_i[i].fu_cat == FU_BRU) &&
             (dec_uop_i[i].fused_type != FUSE_ADDI_BR) && !lane_aff_br_en_c[i] &&
-            (dec_uop_i[i].ham_op == HAM_NONE)) begin
+            (dec_uop_i[i].ham_op == HAM_NONE) && (dec_uop_i[i].dfg_op != DFG_ALU_BR)) begin
           if (rem_free[1] > rem_free[0]) begin
             lane_iq_sel[i] = IQ_SEL_INT1;
             int1_cnt       = int1_cnt + 3'd1;
@@ -1231,7 +1232,7 @@ module vela_rename #(
                    (iq_int2_free_i >= {{(VELA_IQ_W-2){1'b0}},  eff_int2_cnt}) &&
                    (iq_int3_free_i >= {{(VELA_IQ_W-2){1'b0}},  eff_int3_cnt}) &&
                    (iq_mem_free_i  >= {{(VELA_IQ_W-2){1'b0}},  eff_mem_cnt}) &&
-                   (!CFG_DUAL_LSU  || (iq_mem1_free_i >= {{(VELA_IQ_W-2){1'b0}}, eff_mem1_cnt})) &&
+                   (!(CFG_DUAL_LSU && !CFG_UNIFIED_MEM_IQ) || (iq_mem1_free_i >= {{(VELA_IQ_W-2){1'b0}}, eff_mem1_cnt})) &&
                    (!VELA_ENABLE_FPU || (iq_fp_free_i >= {{(VELA_IQ_W-2){1'b0}}, eff_fp_cnt})) &&
                    (!VELA_ENABLE_RVV || (iq_vec_free_i >= {{(VELA_IQ_W-2){1'b0}}, eff_vec_cnt}));
 
@@ -1271,7 +1272,7 @@ module vela_rename #(
                          (VELA_ENABLE_FPU && (iq_fp_free_i < {{(VELA_IQ_W-2){1'b0}}, eff_fp_cnt})) ||
                          (VELA_ENABLE_RVV && (iq_vec_free_i < {{(VELA_IQ_W-2){1'b0}}, eff_vec_cnt}));
     coupled_stall_c[3] = (iq_mem_free_i  < {{(VELA_IQ_W-2){1'b0}},  eff_mem_cnt}) ||
-                         (CFG_DUAL_LSU && (iq_mem1_free_i < {{(VELA_IQ_W-2){1'b0}}, eff_mem1_cnt}));
+                         (CFG_DUAL_LSU && !CFG_UNIFIED_MEM_IQ && (iq_mem1_free_i < {{(VELA_IQ_W-2){1'b0}}, eff_mem1_cnt}));
     coupled_stall_c[4] = (lq_free_i      < {{(VELA_LQ_W-2){1'b0}},  eff_ld_cnt}) ||
                          (sq_free_i      < {{(VELA_SQ_W-2){1'b0}},  eff_st_cnt});
 
@@ -2517,9 +2518,10 @@ module vela_rename #(
       assign dq_valid_w = (dq_cnt_q != {(DQ_PTR_W+1){1'b0}});
 
       vela_dispatch_dp #(
-        .CFG_RN_LEAST_OCC (CFG_RN_LEAST_OCC),
-        .CFG_DUAL_BRU     (CFG_DUAL_BRU),
-        .CFG_DUAL_LSU     (CFG_DUAL_LSU)
+        .CFG_RN_LEAST_OCC   (CFG_RN_LEAST_OCC),
+        .CFG_DUAL_BRU       (CFG_DUAL_BRU),
+        .CFG_DUAL_LSU       (CFG_DUAL_LSU),
+        .CFG_UNIFIED_MEM_IQ (CFG_UNIFIED_MEM_IQ)
       ) u_dp (
         .clk_i             (clk_i),
         .rst_ni            (rst_ni),

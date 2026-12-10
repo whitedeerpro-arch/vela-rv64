@@ -46,13 +46,14 @@ RTL_BACKEND := \
 	rtl/backend/vela_csr64.sv \
 	rtl/backend/vela_prf.sv \
 	rtl/backend/vela_iq.sv \
+	rtl/backend/vela_iq_mem2p.sv \
 	rtl/backend/vela_rob.sv \
 	rtl/backend/vela_backend.sv
 
 RTL_MEMBLOCK := \
 	rtl/memblock/vela_memblock_m1.sv
 
-# FPU64 sub-tree (standalone unit test)
+# FPU v2 sub-tree (standalone unit test / RTL coding probes)
 RTL_FPU := \
 	rtl/common/vela_prefix_adder.sv \
 	rtl/common/vela_ks_adder.sv \
@@ -68,7 +69,7 @@ RTL_FPU := \
 	rtl/backend/vela_fdivsqrt_srt4.sv \
 	rtl/backend/vela_fpu64.sv
 
-# VPU-128 sub-tree (standalone unit test)
+# VPU-128 sub-tree (standalone unit test / compact RTL coding probes)
 RTL_VPU := \
 	rtl/common/vela_prefix_adder.sv \
 	rtl/common/vela_ks_adder.sv \

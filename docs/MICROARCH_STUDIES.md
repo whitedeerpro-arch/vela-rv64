@@ -150,3 +150,23 @@ On full-SoC RTL (`vela_soc_top`), Vela-RV64 boots an unmodified **OpenSBI v1.3.1
 - **Total Active Cycles**: **`21,012,096`**
 - **End-to-End Boot IPC**: **`1.304`**
 - **Companion Reference Verification**: Identical image verified through `SBI_SRST` -> SysCon `0x5555` clean shutdown on `Rv64Iss` (`27,579,562` instructions).
+
+---
+
+## 7. Study 6 (v2.0): Full-Hierarchy Prefetching, Non-Blocking Store Drain, Unified 40E MEM IQ & Frontier BPU Rebalance
+
+Building on the v1.0 baseline (`OVERALL28 = 1.0881`, `ALL35 = 0.9635`), four staged architectural upgrades were evaluated under full 4-wide RVFI lockstep (`diff_err = 0`):
+
+1. **Full-Hierarchy Prefetch & Cache Fill Overhaul (`FDIP v2` + `4-MSHR CWF L1I` + `Berti v7` + `L2 Timely BOP v2` + `12-MSHR L2`)**:
+   - `OVERALL28 +6.030%` (`1.0881 -> 1.1537`), `StdHi +12.32%`, `ALL35 +8.09%`, `bench_fe_icache_fdip @40 +43.07%`, `bench_dside_pref_stress @80 +20.63%`.
+2. **Scalar Resource Rebalance (`64E` Lean Split FTQ + `32` Br-Chkpt + `8-Slot` Non-Blocking Store Drain)**:
+   - `OVERALL28 +3.188%` (`1.1537 -> 1.1905`), `EXTRA7 +7.738%`, `ALL35 +4.083%` (`1.0414 -> 1.0839`), `ADV5 @40 +24.80%`, `ADV1 @40 +15.18%`, `bench_cap_a76_stress @40 +13.43%`.
+   - Falsified & kept disabled: `CFG_DUAL_BRU = 1` (`-0.17%` geomean across 10 control-flow kernels).
+3. **Classic Microarchitectural Mechanisms (`WC-MSHR + 4-Store/cyc Commit` + Dual-Stage `PWC` + Classic `Store Sets MDP` + Unified `40E` 2P Load/Store IQ & Zero-PRF-Port STD)**:
+   - `OVERALL28 +13.560%` (`1.1905 -> 1.3519`), `Std10 +10.80%`, `StdHi +12.69%`, `Adv10 +12.11%`, `Adv40 +20.76%`, `ALL35 +10.538%` (`1.0839 -> 1.1981`).
+   - Highlights: `ADV2 @40 +111.11%`, `h_sv39x4_guest_test +63.43%` (memory violations `-78%`), `bench_mmu_pwc_stress +44.8%/+45.0%`, `bench_storeset_wc_stress +32.1%/+33.6%`, `bench_dhrystone 3.5226 (+14.13%)`, `bench_fp_linpack +8.95%/+15.43%`.
+   - Falsified & rejected: `L2 MSHR = 16` (`+0.26%`), asymmetric Int IQ `32/32/16/16` (`-3.85%`, starves `INT2/3`).
+4. **Frontier BPU Rebalance (`512E` SA uFTB / `8192E` XOR-16b Main FTB / `8×2K` TAGE / `6×256` ITTAGE + Track 1 Fixes) & IFU Predecode Phantom-Branch Guard**:
+   - Closed two critical frontend bugs: (a) partial-tag FTB/uFTB false hits stamping `pred_taken = 1` on non-CFI instructions without triggering misprediction (fixed in 1 cycle with zero backend flush by exact RV64GC predecode in `vela_ifu` + uFTB/FTB invalidation); (b) raw `p[SET_W-1:0]` indexing under `CFG_UNALIGNED_FETCH = 1` leaving 75%–87.5% of sets empty (fixed by bijective XOR-folded set + 16-bit tag hashing).
+   - 5-stage 6-benchmark ablation: `GeoMean6 +11.57%` (`1.6859 -> 1.8810`), `bench_bpu_large_ftb @10/@40 +67.65% / +65.20%` (mispredictions `-58.7%`), `bench_fe_icache_fdip` mispredictions `-49.1%`, `bench_branch_control +9.95%`, `bench_coremark_mini +3.52%`.
+   - Full canonical suite: `Std10 +1.309%` (`1.7120`), `OVERALL28 +0.369%` (`1.3569`, **cumulative `+24.7%` over v1.0**), `ALL35 +0.304%` (`1.2017`), `ALL36 +1.745%`, `ALL37 +3.087%`.

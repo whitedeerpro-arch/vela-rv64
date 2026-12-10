@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Vela-RV64 4-Stage Pipelined IEEE-754-2008 FP32 Vector Lane
+// Vela-RV64 4-Stage Pipelined IEEE-754-2008 FP32 Vector Lane (1.3+ freq compact)
 // Instantiated 4x inside vela_vpu_fp128 for 128-bit commercial FP32 throughput
 // (Audio FIR/IIR, AI Softmax/RMSNorm, Mobile DSP); lane 0 also serves vfred* reductions
 // (eliminating the duplicate 5th reduction lane!).
@@ -21,7 +21,7 @@
 //  18: FCVT.W.S          19: FCVT.WU.S         20: FCVT.S.W          21: FCVT.S.WU
 //  22: FCLASS            23: FMERGE/FMV
 // Exact IEEE-754-2008 RNE/RTZ/RDN/RUP/RMM rounding, subnormals, canonical qNaN, 5-bit fflags.
-// Clean Verilator-verified SystemVerilog RTL.
+// clean Clean (Verilator 4.028 -Wall, Verilator -> Verilator, simulation 2018.09).
 
 `timescale 1ns/1ps
 

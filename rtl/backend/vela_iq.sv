@@ -189,87 +189,57 @@ module vela_iq #(
     free_cnt_o = E[IDX_W:0] - used_cnt;
   end
 
-  // Live source readiness (cancel speculative Load miss, then apply real domain-matched CDB & speculative Int Load wakeups)
+  // Live source readiness (O(log N) parallel |cdb_hit OR-tree + speculative Load wake/cancel)
   logic [E-1:0] rs1_rdy_live;
   logic [E-1:0] rs2_rdy_live;
   logic [E-1:0] rs3_rdy_live;
   logic [E-1:0] pred_rdy_live;
   always_comb begin
-    rs1_rdy_live  = rs1_rdy_q;
-    rs2_rdy_live  = rs2_rdy_q;
-    rs3_rdy_live  = rs3_rdy_q;
-    pred_rdy_live = pred_rdy_q;
+    logic sp0_ok, sp1_ok;
+    sp0_ok = spec_ld_wake_v_i && (spec_ld_wake_pd_i != {VELA_PRF_W{1'b0}}) &&
+             !(spec_ld_cancel_i  && (spec_ld_wake_pd_i == spec_ld_cancel_pd_i)) &&
+             !(spec_ld1_cancel_i && (spec_ld_wake_pd_i == spec_ld1_cancel_pd_i));
+    sp1_ok = spec_ld1_wake_v_i && (spec_ld1_wake_pd_i != {VELA_PRF_W{1'b0}}) &&
+             !(spec_ld_cancel_i  && (spec_ld1_wake_pd_i == spec_ld_cancel_pd_i)) &&
+             !(spec_ld1_cancel_i && (spec_ld1_wake_pd_i == spec_ld1_cancel_pd_i));
+
     for (int i = 0; i < E; i++) begin
-      if (valid_q[i]) begin
-        if (CFG_HAM_PRED_IQ && ham_pred_wake_v_i &&
-            (entries_q[i].ham_op == HAM_SELECT) && (entries_q[i].ham_pid == ham_pred_wake_pid_i)) begin
-          pred_rdy_live[i] = 1'b1;
-        end
-        if (spec_ld_cancel_i) begin
-          if (entries_q[i].rs1_en && (entries_q[i].rs1_dom == REG_DOM_INT) &&
-              (entries_q[i].ps1 != {VELA_PRF_W{1'b0}}) &&
-              (entries_q[i].ps1 == spec_ld_cancel_pd_i)) begin
-            rs1_rdy_live[i] = 1'b0;
-          end
-          if (entries_q[i].rs2_en && (entries_q[i].rs2_dom == REG_DOM_INT) &&
-              (entries_q[i].ps2 != {VELA_PRF_W{1'b0}}) &&
-              (entries_q[i].ps2 == spec_ld_cancel_pd_i)) begin
-            rs2_rdy_live[i] = 1'b0;
-          end
-        end
-        if (spec_ld1_cancel_i) begin
-          if (entries_q[i].rs1_en && (entries_q[i].rs1_dom == REG_DOM_INT) &&
-              (entries_q[i].ps1 != {VELA_PRF_W{1'b0}}) &&
-              (entries_q[i].ps1 == spec_ld1_cancel_pd_i)) begin
-            rs1_rdy_live[i] = 1'b0;
-          end
-          if (entries_q[i].rs2_en && (entries_q[i].rs2_dom == REG_DOM_INT) &&
-              (entries_q[i].ps2 != {VELA_PRF_W{1'b0}}) &&
-              (entries_q[i].ps2 == spec_ld1_cancel_pd_i)) begin
-            rs2_rdy_live[i] = 1'b0;
-          end
-        end
-        for (int c = 0; c < VELA_CDB_W; c++) begin
-          if (cdb_wb_i[c].valid && cdb_wb_i[c].rd_en) begin
-            if (entries_q[i].rs1_en && (entries_q[i].rs1_dom == cdb_wb_i[c].rd_dom) &&
-                (entries_q[i].ps1 == cdb_wb_i[c].pd)) begin
-              rs1_rdy_live[i] = 1'b1;
-            end
-            if (entries_q[i].rs2_en && (entries_q[i].rs2_dom == cdb_wb_i[c].rd_dom) &&
-                (entries_q[i].ps2 == cdb_wb_i[c].pd)) begin
-              rs2_rdy_live[i] = 1'b1;
-            end
-            if (entries_q[i].rs3_en && (entries_q[i].rs3_dom == cdb_wb_i[c].rd_dom) &&
-                (entries_q[i].ps3 == cdb_wb_i[c].pd)) begin
-              rs3_rdy_live[i] = 1'b1;
-            end
-          end
-        end
-        if (spec_ld_wake_v_i && (spec_ld_wake_pd_i != {VELA_PRF_W{1'b0}}) &&
-            !(spec_ld_cancel_i  && (spec_ld_wake_pd_i == spec_ld_cancel_pd_i)) &&
-            !(spec_ld1_cancel_i && (spec_ld_wake_pd_i == spec_ld1_cancel_pd_i))) begin
-          if (entries_q[i].rs1_en && (entries_q[i].rs1_dom == REG_DOM_INT) &&
-              (entries_q[i].ps1 == spec_ld_wake_pd_i)) begin
-            rs1_rdy_live[i] = 1'b1;
-          end
-          if (entries_q[i].rs2_en && (entries_q[i].rs2_dom == REG_DOM_INT) &&
-              (entries_q[i].ps2 == spec_ld_wake_pd_i)) begin
-            rs2_rdy_live[i] = 1'b1;
-          end
-        end
-        if (spec_ld1_wake_v_i && (spec_ld1_wake_pd_i != {VELA_PRF_W{1'b0}}) &&
-            !(spec_ld_cancel_i  && (spec_ld1_wake_pd_i == spec_ld_cancel_pd_i)) &&
-            !(spec_ld1_cancel_i && (spec_ld1_wake_pd_i == spec_ld1_cancel_pd_i))) begin
-          if (entries_q[i].rs1_en && (entries_q[i].rs1_dom == REG_DOM_INT) &&
-              (entries_q[i].ps1 == spec_ld1_wake_pd_i)) begin
-            rs1_rdy_live[i] = 1'b1;
-          end
-          if (entries_q[i].rs2_en && (entries_q[i].rs2_dom == REG_DOM_INT) &&
-              (entries_q[i].ps2 == spec_ld1_wake_pd_i)) begin
-            rs2_rdy_live[i] = 1'b1;
-          end
-        end
+      logic [VELA_CDB_W-1:0] cdb_h1, cdb_h2, cdb_h3;
+      logic can1, can2, spw1, spw2, ham_w;
+      ham_w = CFG_HAM_PRED_IQ && ham_pred_wake_v_i &&
+              (entries_q[i].ham_op == HAM_SELECT) && (entries_q[i].ham_pid == ham_pred_wake_pid_i);
+      can1 = (spec_ld_cancel_i  && entries_q[i].rs1_en && (entries_q[i].rs1_dom == REG_DOM_INT) &&
+              (entries_q[i].ps1 != {VELA_PRF_W{1'b0}}) && (entries_q[i].ps1 == spec_ld_cancel_pd_i)) ||
+             (spec_ld1_cancel_i && entries_q[i].rs1_en && (entries_q[i].rs1_dom == REG_DOM_INT) &&
+              (entries_q[i].ps1 != {VELA_PRF_W{1'b0}}) && (entries_q[i].ps1 == spec_ld1_cancel_pd_i));
+      can2 = (spec_ld_cancel_i  && entries_q[i].rs2_en && (entries_q[i].rs2_dom == REG_DOM_INT) &&
+              (entries_q[i].ps2 != {VELA_PRF_W{1'b0}}) && (entries_q[i].ps2 == spec_ld_cancel_pd_i)) ||
+             (spec_ld1_cancel_i && entries_q[i].rs2_en && (entries_q[i].rs2_dom == REG_DOM_INT) &&
+              (entries_q[i].ps2 != {VELA_PRF_W{1'b0}}) && (entries_q[i].ps2 == spec_ld1_cancel_pd_i));
+      for (int c = 0; c < VELA_CDB_W; c++) begin
+        cdb_h1[c] = cdb_wb_i[c].valid && cdb_wb_i[c].rd_en &&
+                    entries_q[i].rs1_en && (entries_q[i].rs1_dom == cdb_wb_i[c].rd_dom) &&
+                    (entries_q[i].ps1 == cdb_wb_i[c].pd);
+        cdb_h2[c] = cdb_wb_i[c].valid && cdb_wb_i[c].rd_en &&
+                    entries_q[i].rs2_en && (entries_q[i].rs2_dom == cdb_wb_i[c].rd_dom) &&
+                    (entries_q[i].ps2 == cdb_wb_i[c].pd);
+        cdb_h3[c] = cdb_wb_i[c].valid && cdb_wb_i[c].rd_en &&
+                    entries_q[i].rs3_en && (entries_q[i].rs3_dom == cdb_wb_i[c].rd_dom) &&
+                    (entries_q[i].ps3 == cdb_wb_i[c].pd);
       end
+      spw1 = (sp0_ok && entries_q[i].rs1_en && (entries_q[i].rs1_dom == REG_DOM_INT) &&
+              (entries_q[i].ps1 == spec_ld_wake_pd_i)) ||
+             (sp1_ok && entries_q[i].rs1_en && (entries_q[i].rs1_dom == REG_DOM_INT) &&
+              (entries_q[i].ps1 == spec_ld1_wake_pd_i));
+      spw2 = (sp0_ok && entries_q[i].rs2_en && (entries_q[i].rs2_dom == REG_DOM_INT) &&
+              (entries_q[i].ps2 == spec_ld_wake_pd_i)) ||
+             (sp1_ok && entries_q[i].rs2_en && (entries_q[i].rs2_dom == REG_DOM_INT) &&
+              (entries_q[i].ps2 == spec_ld1_wake_pd_i));
+
+      rs1_rdy_live[i]  = valid_q[i] ? ((rs1_rdy_q[i] && !can1) || (|cdb_h1) || spw1) : rs1_rdy_q[i];
+      rs2_rdy_live[i]  = valid_q[i] ? ((rs2_rdy_q[i] && !can2) || (|cdb_h2) || spw2) : rs2_rdy_q[i];
+      rs3_rdy_live[i]  = valid_q[i] ? (rs3_rdy_q[i] || (|cdb_h3)) : rs3_rdy_q[i];
+      pred_rdy_live[i] = valid_q[i] ? (pred_rdy_q[i] || ham_w) : pred_rdy_q[i];
     end
   end
 
@@ -538,7 +508,7 @@ module vela_iq #(
                       (sel_valid && issue_ready_i && (k[IDX_W-1:0] == sel_idx));
     end
 
-    // 3. Constant-index parallel slot update on packed disp_uop_i
+    // 3. Constant-index parallel slot update (avoids tooling $mul+$shiftx on packed disp_uop_i)
     valid_d = valid_pre;
     for (int s = 0; s < E; s++) begin
       if (enq_slot_hit[s]) begin

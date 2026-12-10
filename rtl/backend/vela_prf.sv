@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Vela-RV64 128 x 64-bit Integer Physical Register File (PRF)
-// Unreset register array (low-fanout reset architecture), hardwired p0 == 0,
+// Unreset register array for compact compact DFF mapping, hardwired p0 == 0,
 // full same-cycle write-to-read bypass across all WPORTS.
 
 `timescale 1ns/1ps

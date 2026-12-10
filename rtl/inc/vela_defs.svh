@@ -4,12 +4,14 @@
 //             + K[Zkn/Zks/Zkr/Zkt] + H[Hypervisor v1.0, Sv39x4] + V[RVV 1.0, VLEN=128])
 //             + Priv v1.12 (M/HS/U/VS/VU + Sv39)
 //
-// Clean RTL coding contract (STRICTLY ENFORCED):
-//   - Verilator-clean SystemVerilog (`--lint-only -Wall`)
+// RTL coding compatibility contract (STRICTLY ENFORCED):
+//   - Verilator 4.028 (`--lint-only -Wall`)
+//   - Clean Verilator-ready SystemVerilog (`--lint-only -Wall`)
+//   - Verilator (`-sverilog`)
 // Rules:
 //   - File-scope localparam / typedef enum / typedef struct packed ONLY (no SV package/import).
 //   - No SV interface/modport, no unpacked array ports, no PARAM'(expr) casts, no '{...} patterns.
-//   - Guard RVFI-only observation logic and simulation assertions with `ifndef VELA_NO_RVFI.
+//   - Guard all $fatal/$error/assertions with `ifndef VELA_NO_RVFI.
 //   - TRUE PARAMETERIZATION: All RTL modules MUST derive widths from VELA_* localparams below.
 
 `ifndef VELA_DEFS_SVH
@@ -82,12 +84,12 @@ localparam int VELA_FPRF_ENTRIES    = 160;  // FP Physical Register File (f0..f3
 localparam int VELA_FPRF_W          = 8;    // Shares 8-bit tag width with Int PRF for uniform IQ/CDB
 localparam int VELA_VREG_ENTRIES    = 32;   // Architectural Vector Register File (32 x 128-bit in VPU)
 
-localparam int VELA_BR_CHKPT_NUM    = 24;   // 24 speculative branch checkpoints (matched to 192-ROB / 24-IQ)
-localparam int VELA_BR_MASK_W       = 24;
+localparam int VELA_BR_CHKPT_NUM    = 32;   // 32 speculative branch checkpoints (matched to 64-FTQ / 192-ROB)
+localparam int VELA_BR_MASK_W       = 32;
 localparam int VELA_BR_ID_W         = 5;
 
-localparam int VELA_FTQ_ENTRIES     = 32;
-localparam int VELA_FTQ_W           = 5;
+localparam int VELA_FTQ_ENTRIES     = 64;
+localparam int VELA_FTQ_W           = 6;
 localparam int VELA_IBUF_ENTRIES    = 16;
 localparam int VELA_ROB_ENTRIES     = 192;
 localparam int VELA_ROB_W           = 8;    // Covers up to 192 ROB entries
@@ -229,6 +231,14 @@ typedef struct packed {
   logic                        low_conf;    // Final S3 low-confidence bit
   logic [VELA_BPU_META_W-1:0]    meta;        // Final S3 128-bit training metadata
 } bpu_s3_meta_t;
+
+// M18 IFU Predecode Phantom-Branch Guard -> FTQ & BPU fast 1-cycle recovery packet
+typedef struct packed {
+  logic                        valid;       // 1 = IFU caught pred_taken on non-CFI / misaligned / wrong-length slot
+  logic [VELA_FTQ_W-1:0]         ftq_idx;     // Offending FTQ entry index
+  logic [VELA_PC_HW_W-1:0]       start_pc;    // Offending block start_pc[38:1] (for uFTB/FTB invalidation)
+  logic [VELA_PC_HW_W-1:0]       fall_pc;     // True sequential fall-through next-block PC[38:1]
+} ifu_phantom_redir_t;
 
 typedef struct packed {
   logic [VELA_PC_HW_W-1:0]       start_pc;

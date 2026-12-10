@@ -11,7 +11,7 @@
 
 **Vela-RV64** is an open-source, 4-wide parameterized **`RV64GCBKHV_Zicond`** out-of-order RISC-V research processor and Linux-capable SoC written in clean, Verilator-ready SystemVerilog.
 
-> **中文简介**：**Vela-RV64** 是一个面向微架构研究的开源 **64 位 4 发射乱序 RISC-V 处理器与全系统 SoC**（完整支持 **`RV64GCBKHV_Zicond`** 与特权架构 v1.12）。工程聚焦于**“不靠盲目堆宽、而是靠前沿微架构机制撬动单核效率”**的设计路线：集成了 64 KB 零启动气泡三级覆盖混合分支预测器（`TAGE-MP-RUNLTS` + 2-Slot FTB）、中端算子代数融合引擎（`DFG-RAT v2` 跨周期计算图折叠 + 对称 3:2 CSA 双 AGU + 低置信度短菱形谓词化）、均衡深度乱序双域后端（`192-ROB / 224-IntPRF / 160-FPPRF / 24E×7-IQ / 64-LQ / 64-SQ`）、核内 128-bit `RVV 1.0 + vdot4` 向量引擎，以及带 1-bit 颜色硬件反别名的 64 KB 真 VIPT 一级缓存 + 512 KB 一致性就绪二级缓存。全核支持 4 宽 RVFI 锁步差分、OpenSBI + Linux 6.6 真实启动，并内置开箱即用的 **QEMU/Linux、Spike/HTIF 与 SPEC2006 SimPoint/DRAMsim3** 评测框架。
+> **中文简介**：**Vela-RV64 v2.0** 是一个面向微架构研究的开源 **64 位 4 发射乱序 RISC-V 处理器与全系统 SoC**（完整支持 **`RV64GCBKHV_Zicond`** 与特权架构 v1.12）。工程聚焦于**“不靠盲目堆宽、而是靠前沿微架构机制撬动单核效率”**的设计路线：集成了 **~174 KB 零启动气泡三级覆盖混合分支预测器**（`512E 4W SA uFTB` + `8192E 4W XOR-16b Main FTB` + `8×2K TAGE` + `16K Bimodal` + `6×256 ITTAGE` + `MP-Perceptron` + `Whole-RF RUNLTS`）、**IFU 预译码幽灵分支守卫**、真解耦 `FDIP v2` + `4-MSHR CWF` L1 I$、中端算子代数融合引擎（`DFG-RAT v2` + 对称 3:2 CSA 双 AGU + 低置信度短菱形谓词化）、均衡深度乱序双域后端（`192-ROB / 224-IntPRF / 160-FPPRF / 64-FTQ / 32-Chkpt / 统一 40E 双口 MEM IQ + 零 PRF 端口专用 STD / 64-LQ / 64-SQ` + `4-Store/cyc` 提交 + 经典 **Store Sets MDP**）、双阶 `Sv39/Sv39x4` 硬件 **PWC**、核内 128-bit `RVV 1.0 + vdot4` 向量引擎，以及带 1-bit 颜色硬件反别名的 64 KB 真 VIPT 一级缓存（`8-Bank XOR` + `8-MSHR` 写合并 + `8-Slot` 非阻塞写回 + `Berti v7`）+ 512 KB `12-MSHR` 一致性就绪二级缓存（`DRRIP` + `Timely BOP v2`）。全核支持 4 宽 RVFI 锁步差分、OpenSBI + Linux 6.6 真实启动，并内置开箱即用的 **QEMU/Linux、Spike/HTIF 与 SPEC2006 SimPoint/DRAMsim3** 评测框架。
 
 ### Why Vela-RV64?
 
@@ -30,20 +30,22 @@ Modern high-IPC processor studies often jump straight to 8-wide mega-cores with 
   - `B` (`Zba/Zbb/Zbc/Zbs`) + Scalar Crypto `K` (`Zbkb/Zbkc/Zbkx/Zknd/Zkne/Zknh/Zksed/Zksh/Zkr/Zkt`)
   - Hypervisor `H v1.0` (`M/HS/U/VS/VU`, 25 H/VS CSRs, 13 `HLV/HLVX/HSV`, `HFENCE.VVMA/GVMA`, 2-stage nested `Sv39x4`)
   - Vector `V` (`RVV 1.0`, `VLEN=128`, `ELEN=64`, native `4×FP32`, `vdot4/vdot4u/vdot4su`, coherent Vector LSU, exact `vstart` traps)
-- **Zero-Startup-Bubble 3-Stage Overriding Frontier BPU (`~64 KB`)**:
-  - `S1 (0-bubble)`: 64-entry FA 2-slot `uFTB` + 32-entry `RAS`
-  - `S2 (+1c override)`: 2048-entry 2-slot `FTB` + `8K×2b` Bimodal + 6-table geometric `TAGE` (`L = {6, 16, 36, 80, 160, 320}`) + 64-entry `Loop`
-  - `S3 (+2c override)`: 12-table Multiperspective Hashed Perceptron + Whole-RF `RUNLTS` data-aware channel + online SGD meta-fusion + `4×128` geometric `ITTAGE`
+- **Zero-Startup-Bubble 3-Stage Overriding Frontier BPU (`~174 KB` default; compact `~114 KB` option) & IFU Phantom-Branch Guard**:
+  - `S1 (0-bubble)`: `512`-entry (`128 sets × 4 ways`, 16b bijective XOR-folded tag) 2-slot **`uFTB`** + `32`-entry `RAS`
+  - `S2 (+1c override)`: `8192`-entry (`2048 sets × 4 ways`, 16b bijective XOR-folded tag) 2-slot **`Main FTB`** + `16K×2b` Bimodal + **8-table geometric `TAGE`** (`L = {4, 9, 18, 36, 72, 144, 240, 320}`, `2048` entries/table, 12b tag, 16E `use_alt_on_na`, length-scaled PHR) + `64`-entry `Loop` + zero-bubble Silent-GHR forward
+  - `S3 (+2c override)`: 12-table Multiperspective Hashed Perceptron (confidence-gated over strong TAGE) + Whole-RF `RUNLTS` data-aware channel + online SGD meta-fusion + **6-table geometric `ITTAGE`** (`6×256`, `L = {0, 4, 12, 28, 64, 128}`, 12b tag)
+  - **IFU Predecode Phantom-Branch Guard**: Exact RV64GC 16b/32b CFI predecode catches any partial-tag false hit on non-CFI / misaligned / wrong-length slots in 1 cycle with zero backend flush and immediately invalidates the offending uFTB/FTB entry
 - **Mid-End Operator-Algebra Fusion & Balanced `RN1 | RN2 -> DQ(4) -> DP`**:
+  - `64`-entry lean split `FTQ` + decoupled **`FDIP v2`** (16-block lookahead + low-confidence throttling) + `4-MSHR` Critical-Word-First non-blocking `64 KB` VIPT L1 I$
   - Parallel 6-in -> 4-uop decode with RV64 Macro-Op Fusion, symmetric Dual-AGU 3:2 CSA load compression, adjacent dead-producer `2->1` ALU compression (`FUSE_DFG_ALU`), and zero-BPU-change short-hammock predication
-  - `DFG-RAT v2` cross-cycle incremental dependency-graph collapse with 32-entry `dfg_pin` deferred reclaim, zero-idiom & commit-only `MOVE_ELIM`
+  - `DFG-RAT v2` cross-cycle incremental dependency-graph collapse with 32-entry `dfg_pin` deferred reclaim, `32` branch checkpoints, zero-idiom & commit-only `MOVE_ELIM`
 - **Deep Balanced Out-of-Order Execution (`9` Execution Ports / `10` CDB Lanes)**:
-  - `192-ROB`, `224×64` Int PRF, `160×64` FP PRF, `24` branch checkpoints (`1c` restore), `24E×7` Split IQs + `IQ_VEC`, `64-LQ / 64-SQ`
+  - `192-ROB` (up to **4 stores committed/cycle**), `224×64` Int PRF, `160×64` FP PRF, `32` branch checkpoints (`1c` restore), `24E×4` Int IQs + **Unified `40E` 2-Port Load/Store IQ (`vela_iq_mem2p`) + Zero-PRF-Port Dedicated STD** + `24E` FP IQ + `IQ_VEC` (all with $O(\log N)$ parallel age-select trees), `64-LQ / 64-SQ`
   - `4× ALU64` (Kogge-Stone + `Zicond` + fused `ALU0+BRU0`), `MDU64` (3c Booth+CSA+KS MUL / early-out R4 DIV), 1-cycle tree `BKU64`, modular IEEE-754 `RV64FD` FPU (`5c FMA`, `3c Far/Close FADD`, `3c FCVT`, non-blocking dual-stage R4 SRT `FDIV/FSQRT`), in-core `VPU128`
-- **Coherent-Ready Memory Hierarchy & Sv39/Sv39x4 MMU**:
-  - `64 KB` 8-way True VIPT `L1 I$` + `64 KB` 8-way True VIPT `L1 D$` (1-bit VA color hardware anti-aliasing, `8-Bank XOR` + same-DW broadcast, `8` MSHRs with secondary miss coalescing, 4-stage closed-loop `Berti` prefetcher, dual-port `64b` STLF, 1-strike MDP)
-  - `512 KB` 8-way `8-MSHR` unified L2 cache (2-bit MESI + L1 Snoop Filter + external Snoop/Probe hook + Prefetch-Aware `DRRIP` + `BOP` prefetcher)
-  - `32` I-TLB / `64` D-TLB / `256` 4-way unified L2 STLB (`16b ASID` + `14b VMID`) + 2-stage nested `Sv39/Sv39x4` PTW
+- **Coherent-Ready Memory Hierarchy & Dual-Stage `PWC` Sv39/Sv39x4 MMU**:
+  - `64 KB` 8-way True VIPT `L1 I$` (`4-MSHR CWF` + `FDIP v2`) + `64 KB` 8-way True VIPT `L1 D$` (1-bit VA color hardware anti-aliasing, `8-Bank XOR` + 1-cycle parallel fill/evict + CWF early wakeup, `8` MSHRs with **secondary write-combining**, **8-slot non-blocking store drain**, **Berti v7** VA-color-aware degree-4 prefetcher, dual-port `64b` STLF, classic **Store Sets MDP** [`256×6b SSIT + 32×7b LFST`])
+  - `512 KB` 8-way **`12-MSHR`** unified L2 cache (matched to `8D + 4I`, 2-bit MESI + L1 Snoop Filter + external Snoop/Probe hook + Prefetch-Aware `DRRIP` + **Timely `BOP v2`** with 128E XOR-RR and zero-HOL demand promotion)
+  - `32` I-TLB / `64` D-TLB / `256` 4-way unified L2 STLB (`16b ASID` + `14b VMID`) + 2-stage nested `Sv39/Sv39x4` PTW with **`16E` Stage-1 + `16E` Stage-2 Hardware Page Walk Cache (`PWC`)**
 - **Full-System & Benchmarking Ready**:
   - QEMU `riscv64 virt`-aligned SoC (`CLINT`, `PLIC`, `UART16550`, `SysCon`, **8 GiB** physical DRAM aperture `0x00_8000_0000 .. 0x02_7FFF_FFFF`)
   - Built-in 4-wide RVFI lockstep diff-testing against C++17 `Rv64Iss`
@@ -112,14 +114,14 @@ Modern high-IPC processor studies often jump straight to 8-wide mega-cores with 
 |---|---|---|
 | ISA | `RV64GCBKHV_Zicond` | `XLEN=64`, `VADDR=39`, `GPA=41`, `PADDR=40`, `VLEN=128`, `ELEN=64` |
 | Pipeline Width | `4`-wide Fetch / Decode / Rename / Dispatch / Commit | Parameterized via `VELA_W` (`rtl/inc/vela_defs.svh`) |
-| BPU | `~64 KB` 3-Stage Overriding (`CFG_BPU_64K=1`) | Configurable compact `~32 KB` mode (`CFG_BPU_64K=0`) |
-| Fetch Frontend | `32E` FTQ, `16B` unaligned fetch, `32E` IBuf | Up to 8 insns/cyc RVC parallel gather + Partial-Merge Bypass |
-| Mid-End Pipeline | `DE -> RN1 \| RN2 -> DQ(4) -> DP` | `DFG-RAT v2` (`32E` `dfg_pin`), `24` branch checkpoints |
-| Out-of-Order Window | `192` ROB, `224` Int PRF, `160` FP PRF, `32×128b` VRF | `24E × 7` Split IQs + `IQ_VEC`; `64-LQ` / `64-SQ` |
-| Execution Ports | `9` issue ports / `10` CDB writeback channels | `4×Int/BRU/MDU/BKU/CSR + 2×AGU + 2×FPU + 1×VPU128` |
-| L1 I$ / L1 D$ | `64 KB` / `64 KB`, `128S × 8W`, `64B` line | True VIPT + 1-bit VA color anti-aliasing, `8-Bank XOR`, `8-MSHR`, `Berti v6` |
-| L2 Unified Cache | `512 KB`, `1024S × 8W`, `64B` line, `8` MSHRs | 4-cycle hit, 2-bit MESI + L1 snoop filter, `DRRIP` + `BOP` |
-| MMU / TLB | `32` I-TLB, `64` D-TLB, `256` 4-way L2 STLB | `16b ASID` + `14b VMID`, 2-stage `Sv39 / Sv39x4` PTW |
+| BPU | `~174 KB` 3-Stage Overriding (`512E` uFTB / `8K` FTB / `8×2K` TAGE / `6×256` ITTAGE) | Compact `~114 KB` (`256E/4K`) via `CFG_BPU_UFTB_SETS=64 CFG_BPU_FTB_SETS=1024`; bijective XOR-16b tags |
+| Fetch Frontend | `64E` Lean Split FTQ, `16B` unaligned fetch, `32E` IBuf, **IFU Phantom Guard** | `FDIP v2` (16-block lookahead) + `4-MSHR CWF` L1 I$; up to 8 insns/cyc RVC gather |
+| Mid-End Pipeline | `DE -> RN1 \| RN2 -> DQ(4) -> DP` | `DFG-RAT v2` (`32E` `dfg_pin`), `32` branch checkpoints |
+| Out-of-Order Window | `192` ROB (`4 ST/cyc`), `224` Int PRF, `160` FP PRF, `32×128b` VRF | `24E×4` Int IQ + **Unified `40E` 2P MEM IQ + Dedicated STD** + `24E` FP IQ + `IQ_VEC`; `64-LQ / 64-SQ` |
+| Execution Ports | `9` issue ports / `10` CDB writeback channels | `4×Int/BRU/MDU/BKU/CSR + 2×AGU (+STD) + 2×FPU + 1×VPU128` |
+| L1 I$ / L1 D$ | `64 KB` (`4-MSHR CWF`) / `64 KB` (`8-MSHR WC`, `8-Slot` NB-Drain) | True VIPT + 1-bit color anti-aliasing, `8-Bank XOR`, `Berti v7`, **Store Sets MDP** (`256×6b SSIT + 32×7b LFST`) |
+| L2 Unified Cache | `512 KB`, `1024S × 8W`, `64B` line, **`12` MSHRs** (`8D + 4I`) | 4-cycle hit, 2-bit MESI + L1 snoop filter, `DRRIP` + **Timely `BOP v2`** (128E XOR-RR) |
+| MMU / TLB | `32` I-TLB, `64` D-TLB, `256` 4-way L2 STLB, **`16E+16E` PWC** | `16b ASID` + `14b VMID`, 2-stage `Sv39 / Sv39x4` PTW with dual-stage Page Walk Cache |
 | SoC Memory Map | BootROM `0x1000`, CLINT `0x0200_0000`, PLIC `0x0C00_0000`, UART `0x1000_0000`, SysCon `0x1000_2000`, DRAM `0x8000_0000` | `8 GiB` DRAM aperture (`0x00_8000_0000 .. 0x02_7FFF_FFFF`), bounded by `--ram-mb` |
 
 ---

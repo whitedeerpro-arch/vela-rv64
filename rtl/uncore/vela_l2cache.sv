@@ -2,7 +2,7 @@
 // Vela-RV64 Coherence-Ready Unified L2 Cache (256 KB 8-Way Default)
 //   - Scalable Geometry: SETS x WAYS x 64B (default 512 x 8 x 64B = 256 KB)
 //   - 4-Entry Non-Blocking Out-of-Order MSHRs (hit-under-miss, concurrent fills)
-//   - Exact 128-bit Burst Bus Protocol matching vela_bus_xbar / vela_dcache / tb_soc_bench:
+//   - Exact 128-bit Burst Bus Protocol matching vela_bus_xbar / vela_dcache / tb_soc_diff:
 //       * 4-beat Read      (we=0, burst=1): DC (IDs 0..7) or IC (ID 8) -> 4 beats, rlast=(b==3)
 //       * 1-beat PTW Read  (we=0, burst=0): PTW (ID 9) -> 1 beat at addr[5:4], rlast=1
 //       * 4-beat Writeback (we=1, burst=1): DC dirty victim / FENCE.I (posted-write, no rsp ack)
@@ -12,7 +12,7 @@
 //     single-cycle exact aging; CFG_L2_DRRIP=0: 7b 8-Way Tree-PLRU)
 //   - Best-Offset Hardware Prefetcher (CFG_L2_BOP=1: Michaud HPCA'16, 64-entry RR table,
 //     12 candidate offsets, adaptive throttling, strict 4 KiB page & RAM-only guard)
-//   - Clean Verilator-verified SystemVerilog RTL.
+//   - clean Clean (Verilator 4.028 -Wall, Verilator -> Verilator, simulation 2018.09)
 
 `timescale 1ns/1ps
 `include "vela_defs.svh"
@@ -26,7 +26,8 @@ module vela_l2cache #(
   parameter int LINE_BYTES      = VELA_LINE_BYTES,
   parameter int HIT_LAT         = 4,    // Configurable realistic L2 hit latency (cycles before beat 0)
   parameter bit CFG_L2_DRRIP    = 1'b1, // 1=DRRIP (2b RRPV + Set-Dueling PSEL: SRRIP vs BIP); 0=Tree-PLRU
-  parameter bit CFG_L2_BOP      = 1'b1  // 1=Best-Offset Hardware Prefetcher (page-bounded, RAM-only)
+  parameter bit CFG_L2_BOP      = 1'b1, // 1=Best-Offset Hardware Prefetcher (page-bounded, RAM-only)
+  parameter bit CFG_L2_BOP_V2   = 1'b1  // 1=M15 Timely BOP v2 (Fill-Time RR, 16 Offsets/2x Score, 4-PQ, Zero-HOL Promote)
 ) (
   input  logic                  clk_i,
   input  logic                  rst_ni,
@@ -72,13 +73,16 @@ module vela_l2cache #(
   localparam logic [BEAT_W-1:0] LAST_BEAT = BEATS[BEAT_W-1:0] - {{(BEAT_W-1){1'b0}}, 1'b1};
   localparam logic [3:0]        HIT_LAT_CNT_INIT = (HIT_LAT >= 4) ? (HIT_LAT[3:0] - 4'd2) : 4'd2;
 
-  // BOP Constants (Michaud HPCA'16: 64-entry RR table, 12 candidate offsets)
-  localparam int BOP_OFF_NUM   = 12;
-  localparam int BOP_RR_BITS   = 6;
-  localparam int BOP_RR_SIZE   = 64;
+  // BOP Constants (Michaud HPCA'16: V1 64-entry direct RR / 12 offsets; V2 128-entry XOR-hashed RR / 16 offsets / 2x score)
+  localparam int BOP_OFF_NUM   = 16;
+  localparam int BOP_RR_BITS   = 7;
+  localparam int BOP_RR_SIZE   = 128;
   localparam int BOP_RR_TAG_W  = 16;
-  localparam logic [6:0] BOP_MAX_ROUNDS = 7'd64;
-  localparam logic [4:0] BOP_SCORE_MAX  = 5'd20;
+  localparam int BOP_PQ_DEPTH  = 4;
+  localparam int BOP_DEG2_MIN_FREE_INT = (MSHR_NUM >= 6) ? 4 : 3;
+  localparam logic [MSHR_CNT_W-1:0] BOP_DEG2_MIN_FREE = BOP_DEG2_MIN_FREE_INT[MSHR_CNT_W-1:0];
+  localparam logic [6:0] BOP_MAX_ROUNDS = CFG_L2_BOP_V2 ? 7'd32 : 7'd64;
+  localparam logic [4:0] BOP_SCORE_MAX  = CFG_L2_BOP_V2 ? 5'd12 : 5'd20;
   localparam logic [4:0] BOP_SCORE_BAD  = 5'd4;
 
   // ==========================================================================
@@ -90,6 +94,10 @@ module vela_l2cache #(
 
   function automatic logic is_addr_bootrom(input logic [VELA_PADDR_W-1:0] pa);
     is_addr_bootrom = (pa >= SOC_BOOTROM_BASE) && (pa <= SOC_BOOTROM_END);
+  endfunction
+
+  function automatic logic is_ic_id(input logic [3:0] id);
+    is_ic_id = (id == 4'd8) || (id == 4'd10) || (id == 4'd11) || (id == 4'd12);
   endfunction
 
   function automatic logic [6:0] plru_update_8(
@@ -111,25 +119,30 @@ module vela_l2cache #(
     plru_update_8 = nxt;
   endfunction
 
-  // Sign-magnitude encoding for 12 BOP candidate offsets:
-  //   0:+1, 1:+2, 2:+3, 3:+4, 4:+6, 5:+8, 6:-1, 7:-2, 8:-3, 9:-4, 10:+5, 11:+10
-  // Returns {is_neg, mag[3:0]}
-  function automatic logic [4:0] bop_cand_off(input logic [3:0] idx);
-    logic [4:0] res;
+  // Sign-magnitude encoding for 16 BOP candidate offsets:
+  //   0:+1, 1:+2, 2:+3, 3:+4, 4:+6, 5:+8, 6:-1, 7:-2, 8:-3, 9:-4,
+  //   10:+5, 11:+10, 12:+12, 13:+16, 14:-6, 15:-8
+  // Returns {is_neg, mag[4:0]}
+  function automatic logic [5:0] bop_cand_off(input logic [3:0] idx);
+    logic [5:0] res;
     case (idx)
-      4'd0:    res = {1'b0, 4'd1};
-      4'd1:    res = {1'b0, 4'd2};
-      4'd2:    res = {1'b0, 4'd3};
-      4'd3:    res = {1'b0, 4'd4};
-      4'd4:    res = {1'b0, 4'd6};
-      4'd5:    res = {1'b0, 4'd8};
-      4'd6:    res = {1'b1, 4'd1};
-      4'd7:    res = {1'b1, 4'd2};
-      4'd8:    res = {1'b1, 4'd3};
-      4'd9:    res = {1'b1, 4'd4};
-      4'd10:   res = {1'b0, 4'd5};
-      4'd11:   res = {1'b0, 4'd10};
-      default: res = {1'b0, 4'd0};
+      4'd0:    res = {1'b0, 5'd1};
+      4'd1:    res = {1'b0, 5'd2};
+      4'd2:    res = {1'b0, 5'd3};
+      4'd3:    res = {1'b0, 5'd4};
+      4'd4:    res = {1'b0, 5'd6};
+      4'd5:    res = {1'b0, 5'd8};
+      4'd6:    res = {1'b1, 5'd1};
+      4'd7:    res = {1'b1, 5'd2};
+      4'd8:    res = {1'b1, 5'd3};
+      4'd9:    res = {1'b1, 5'd4};
+      4'd10:   res = {1'b0, 5'd5};
+      4'd11:   res = {1'b0, 5'd10};
+      4'd12:   res = {1'b0, 5'd12};
+      4'd13:   res = {1'b0, 5'd16};
+      4'd14:   res = {1'b1, 5'd6};
+      4'd15:   res = {1'b1, 5'd8};
+      default: res = {1'b0, 5'd0};
     endcase
     bop_cand_off = res;
   endfunction
@@ -137,10 +150,10 @@ module vela_l2cache #(
   function automatic logic [LINE_ADDR_W-1:0] line_add_off(
     input logic [LINE_ADDR_W-1:0] base_line,
     input logic                   neg,
-    input logic [3:0]             mag
+    input logic [4:0]             mag
   );
     logic [LINE_ADDR_W-1:0] ext_mag;
-    ext_mag = {{(LINE_ADDR_W-4){1'b0}}, mag};
+    ext_mag = {{(LINE_ADDR_W-5){1'b0}}, mag};
     if (neg) line_add_off = base_line - ext_mag;
     else     line_add_off = base_line + ext_mag;
   endfunction
@@ -148,14 +161,31 @@ module vela_l2cache #(
   function automatic logic line_sub_off_same_page(
     input logic [5:0] line_in_page,
     input logic       neg,
-    input logic [3:0] mag
+    input logic [4:0] mag
   );
     logic [6:0] sum_in_pg;
-    sum_in_pg = {1'b0, line_in_page} + {3'd0, mag};
+    sum_in_pg = {1'b0, line_in_page} + {2'd0, mag};
     if (neg) begin
-      line_sub_off_same_page = (line_in_page >= {2'd0, mag});
+      line_sub_off_same_page = (line_in_page >= {1'b0, mag});
     end else begin
       line_sub_off_same_page = (sum_in_pg < 7'd64);
+    end
+  endfunction
+
+  // Bijective XOR-folded 128-entry RR table hash under CFG_L2_BOP_V2 (eliminates power-of-2 multi-stream aliasing!)
+  function automatic logic [BOP_RR_BITS-1:0] bop_rr_idx(input logic [19:0] ln_lo);
+    if (CFG_L2_BOP_V2) begin
+      bop_rr_idx = ln_lo[6:0] ^ ln_lo[13:7] ^ {1'b0, ln_lo[19:14]};
+    end else begin
+      bop_rr_idx = {1'b0, ln_lo[5:0]};
+    end
+  endfunction
+
+  function automatic logic [BOP_RR_TAG_W-1:0] bop_rr_tag(input logic [16:0] ln_mid);
+    if (CFG_L2_BOP_V2) begin
+      bop_rr_tag = ln_mid[16:1];
+    end else begin
+      bop_rr_tag = ln_mid[15:0];
     end
   endfunction
 
@@ -222,7 +252,7 @@ module vela_l2cache #(
   // ==========================================================================
   // 4. Registers & Arrays
   // ==========================================================================
-  // Resettable packed valid/touched masks (1-cycle instant reset, zero BLKLOOPINIT)
+  // Resettable packed valid/touched masks (1-cycle instant reset, zero BLKLOOPINIT, lean physical)
   logic [SETS-1:0][WAYS-1:0] valid_q;
   logic [SETS-1:0]           set_touched_q;
 
@@ -316,7 +346,7 @@ module vela_l2cache #(
   logic [BEAT_W-1:0]     snp_beat_q;
   l1_backinv_t           backinv_q;
 
-  // Best-Offset Prefetcher (BOP) State
+  // Best-Offset Prefetcher (BOP / M15 BOP v2) State
   logic [BOP_RR_SIZE-1:0]  bop_rr_valid_q;
   logic [BOP_RR_TAG_W-1:0] bop_rr_tag_q   [0:BOP_RR_SIZE-1]; // Unreset
   logic [4:0]              bop_score_q    [0:BOP_OFF_NUM-1];
@@ -324,9 +354,13 @@ module vela_l2cache #(
   logic [6:0]              bop_round_q;
   logic                    bop_best_valid_q;
   logic                    bop_best_neg_q;
-  logic [3:0]              bop_best_mag_q;
-  logic                    bop_pref_pend_q;
-  logic [LINE_ADDR_W-1:0]  bop_pref_line_q;
+  logic [4:0]              bop_best_mag_q;
+  logic [4:0]              bop_best_score_q;
+  logic [BOP_PQ_DEPTH-1:0] bop_pq_valid_q;
+  logic [LINE_ADDR_W-1:0]  bop_pq_line_q  [0:BOP_PQ_DEPTH-1];
+  logic [1:0]              bop_pq_head_q;
+  logic [1:0]              bop_pq_tail_q;
+  logic [2:0]              bop_pq_cnt_q;
 
   // Performance Counters
   logic [31:0]           cnt_hit_q;
@@ -397,43 +431,77 @@ module vela_l2cache #(
   logic [511:0]            inst_cur_line_c;
 
   logic                    cpu_line_hazard_c;
+  logic                    cpu_other_hazard_c;
+  logic                    cpu_pref_match_c;
+  logic [MSHR_W-1:0]       cpu_pref_match_idx_c;
   logic                    wb_line_hazard_c;
   logic                    snp_line_hazard_c;
   logic                    pref_line_hazard_c;
   logic [WAYS-1:0]         s1_way_reserved_c;
 
+  logic                    bop_pq_head_v_c;
+  logic [LINE_ADDR_W-1:0]  bop_pq_head_line_c;
+  assign bop_pq_head_v_c    = (bop_pq_cnt_q != 3'd0);
+  assign bop_pq_head_line_c = bop_pq_line_q[bop_pq_head_q];
+
   always_comb begin
+    logic wb_wait_is_dem;
+    logic rd_req_is_dem;
+    logic inst_pick_is_dem;
+
     any_mshr_free_c    = 1'b0;
     free_mshr_idx_c    = {MSHR_W{1'b0}};
     free_mshr_cnt_c    = {MSHR_CNT_W{1'b0}};
 
     any_mshr_wb_wait_c = 1'b0;
+    wb_wait_is_dem     = 1'b0;
     wb_wait_mshr_idx_c = {MSHR_W{1'b0}};
     wb_wait_mshr_c     = '0;
 
     any_mshr_rd_req_c  = 1'b0;
+    rd_req_is_dem      = 1'b0;
     rd_req_mshr_idx_c  = {MSHR_W{1'b0}};
     rd_req_mshr_c      = '0;
 
     any_mshr_inst_c    = 1'b0;
+    inst_pick_is_dem   = 1'b0;
     inst_pick_idx_c    = {MSHR_W{1'b0}};
     inst_pick_mshr_c   = '0;
 
     inst_cur_mshr_c    = '0;
     inst_cur_line_c    = 512'd0;
 
-    cpu_line_hazard_c  = 1'b0;
-    wb_line_hazard_c   = 1'b0;
-    snp_line_hazard_c  = 1'b0;
-    pref_line_hazard_c = 1'b0;
-    s1_way_reserved_c  = {WAYS{1'b0}};
+    cpu_line_hazard_c    = 1'b0;
+    cpu_other_hazard_c   = 1'b0;
+    cpu_pref_match_c     = 1'b0;
+    cpu_pref_match_idx_c = {MSHR_W{1'b0}};
+    wb_line_hazard_c     = 1'b0;
+    snp_line_hazard_c    = 1'b0;
+    pref_line_hazard_c   = 1'b0;
+    s1_way_reserved_c    = {WAYS{1'b0}};
 
     if (ev_st_q != EV_IDLE) begin
-      if (ev_line_c == cpu_req_line_c)  cpu_line_hazard_c  = 1'b1;
-      if (ev_line_c == wb_in_line_c)    wb_line_hazard_c   = 1'b1;
-      if (ev_line_c == snp_req_line_c)  snp_line_hazard_c  = 1'b1;
-      if (ev_line_c == bop_pref_line_q) pref_line_hazard_c = 1'b1;
-      if (ev_set_q  == s1_set_c)        s1_way_reserved_c[ev_way_q] = 1'b1;
+      if (ev_line_c == cpu_req_line_c)     begin cpu_line_hazard_c = 1'b1; cpu_other_hazard_c = 1'b1; end
+      if (ev_line_c == wb_in_line_c)       wb_line_hazard_c   = 1'b1;
+      if (ev_line_c == snp_req_line_c)     snp_line_hazard_c  = 1'b1;
+      if (ev_line_c == bop_pq_head_line_c) pref_line_hazard_c = 1'b1;
+      if (ev_set_q  == s1_set_c)           s1_way_reserved_c[ev_way_q] = 1'b1;
+    end
+
+    if (s1_valid_q && (s1_line_c == cpu_req_line_c)) begin
+      cpu_other_hazard_c = 1'b1;
+    end
+    if (s1_valid_q && (s1_line_c == bop_pq_head_line_c)) begin
+      pref_line_hazard_c = 1'b1;
+    end
+    if (wb_in_pending_q && (wb_in_line_c == cpu_req_line_c)) begin
+      cpu_other_hazard_c = 1'b1;
+    end
+    if (wb_in_pending_q && (wb_in_line_c == bop_pq_head_line_c)) begin
+      pref_line_hazard_c = 1'b1;
+    end
+    if (wb_wr_active_q && ({wb_wr_tag_q, wb_wr_set_q} == cpu_req_line_c)) begin
+      cpu_other_hazard_c = 1'b1;
     end
 
     for (int m = 0; m < MSHR_NUM; m++) begin
@@ -444,16 +512,26 @@ module vela_l2cache #(
           free_mshr_idx_c = m[MSHR_W-1:0];
         end
       end else begin
-        if ({mshr_q[m].tag, mshr_q[m].set_idx} == cpu_req_line_c)  cpu_line_hazard_c  = 1'b1;
-        if ({mshr_q[m].tag, mshr_q[m].set_idx} == wb_in_line_c)    wb_line_hazard_c   = 1'b1;
-        if ({mshr_q[m].tag, mshr_q[m].set_idx} == snp_req_line_c)  snp_line_hazard_c  = 1'b1;
-        if ({mshr_q[m].tag, mshr_q[m].set_idx} == bop_pref_line_q) pref_line_hazard_c = 1'b1;
+        if ({mshr_q[m].tag, mshr_q[m].set_idx} == cpu_req_line_c) begin
+          cpu_line_hazard_c = 1'b1;
+          if (mshr_q[m].is_pref && !mshr_q[m].is_rfo_wb && (mshr_q[m].state != MSHR_INSTALL)) begin
+            if (!cpu_pref_match_c) begin
+              cpu_pref_match_c     = 1'b1;
+              cpu_pref_match_idx_c = m[MSHR_W-1:0];
+            end
+          end else begin
+            cpu_other_hazard_c = 1'b1;
+          end
+        end
+        if ({mshr_q[m].tag, mshr_q[m].set_idx} == wb_in_line_c)       wb_line_hazard_c   = 1'b1;
+        if ({mshr_q[m].tag, mshr_q[m].set_idx} == snp_req_line_c)     snp_line_hazard_c  = 1'b1;
+        if ({mshr_q[m].tag, mshr_q[m].set_idx} == bop_pq_head_line_c) pref_line_hazard_c = 1'b1;
 
         if (mshr_q[m].wb_pending) begin
-          if ({mshr_q[m].wb_tag, mshr_q[m].set_idx} == cpu_req_line_c)  cpu_line_hazard_c  = 1'b1;
-          if ({mshr_q[m].wb_tag, mshr_q[m].set_idx} == wb_in_line_c)    wb_line_hazard_c   = 1'b1;
-          if ({mshr_q[m].wb_tag, mshr_q[m].set_idx} == snp_req_line_c)  snp_line_hazard_c  = 1'b1;
-          if ({mshr_q[m].wb_tag, mshr_q[m].set_idx} == bop_pref_line_q) pref_line_hazard_c = 1'b1;
+          if ({mshr_q[m].wb_tag, mshr_q[m].set_idx} == cpu_req_line_c)     begin cpu_line_hazard_c = 1'b1; cpu_other_hazard_c = 1'b1; end
+          if ({mshr_q[m].wb_tag, mshr_q[m].set_idx} == wb_in_line_c)       wb_line_hazard_c   = 1'b1;
+          if ({mshr_q[m].wb_tag, mshr_q[m].set_idx} == snp_req_line_c)     snp_line_hazard_c  = 1'b1;
+          if ({mshr_q[m].wb_tag, mshr_q[m].set_idx} == bop_pq_head_line_c) pref_line_hazard_c = 1'b1;
         end
 
         if (mshr_q[m].set_idx == s1_set_c) begin
@@ -461,24 +539,36 @@ module vela_l2cache #(
         end
       end
 
-      if ((mshr_q[m].state == MSHR_WB_WAIT) && !any_mshr_wb_wait_c) begin
-        any_mshr_wb_wait_c = 1'b1;
-        wb_wait_mshr_idx_c = m[MSHR_W-1:0];
-        wb_wait_mshr_c     = mshr_q[m];
+      // Demand-first MSHR arbitration under CFG_L2_BOP_V2 (strictly beats prefetch MSHRs)
+      if (mshr_q[m].state == MSHR_WB_WAIT) begin
+        if (!any_mshr_wb_wait_c || (CFG_L2_BOP_V2 && !wb_wait_is_dem && !mshr_q[m].is_pref)) begin
+          any_mshr_wb_wait_c = 1'b1;
+          wb_wait_is_dem     = !mshr_q[m].is_pref;
+          wb_wait_mshr_idx_c = m[MSHR_W-1:0];
+          wb_wait_mshr_c     = mshr_q[m];
+        end
       end
 
-      if ((mshr_q[m].state == MSHR_RD_REQ) && !any_mshr_rd_req_c) begin
-        any_mshr_rd_req_c = 1'b1;
-        rd_req_mshr_idx_c = m[MSHR_W-1:0];
-        rd_req_mshr_c     = mshr_q[m];
+      if (mshr_q[m].state == MSHR_RD_REQ) begin
+        if (!any_mshr_rd_req_c || (CFG_L2_BOP_V2 && !rd_req_is_dem && !mshr_q[m].is_pref)) begin
+          any_mshr_rd_req_c = 1'b1;
+          rd_req_is_dem     = !mshr_q[m].is_pref;
+          rd_req_mshr_idx_c = m[MSHR_W-1:0];
+          rd_req_mshr_c     = mshr_q[m];
+        end
       end
 
-      // Pick installable MSHR (demand reads require !rsp_active_q; pref/RFO can install anytime)
-      if ((mshr_q[m].state == MSHR_INSTALL) && !any_mshr_inst_c) begin
+      // Pick installable MSHR (demand reads require !rsp_active_q; demand strictly beats pref/RFO)
+      if (mshr_q[m].state == MSHR_INSTALL) begin
         if (mshr_q[m].is_pref || mshr_q[m].is_rfo_wb || !rsp_active_q) begin
-          any_mshr_inst_c  = 1'b1;
-          inst_pick_idx_c  = m[MSHR_W-1:0];
-          inst_pick_mshr_c = mshr_q[m];
+          logic is_dem_m;
+          is_dem_m = !mshr_q[m].is_pref && !mshr_q[m].is_rfo_wb;
+          if (!any_mshr_inst_c || (CFG_L2_BOP_V2 && !inst_pick_is_dem && is_dem_m)) begin
+            any_mshr_inst_c  = 1'b1;
+            inst_pick_is_dem = is_dem_m;
+            inst_pick_idx_c  = m[MSHR_W-1:0];
+            inst_pick_mshr_c = mshr_q[m];
+          end
         end
       end
 
@@ -531,9 +621,11 @@ module vela_l2cache #(
   // CPU request ready:
   //   - Mid-burst writeback: always ready to finish beats 1..3 immediately!
   //   - New writeback beat 0: ready whenever !wb_in_pending_q && !wb_wait_ev_q && !wb_wr_active_q && !snoop_req_i.valid
-  //   - New demand read: ready when array is free, no higher-prio op, no line hazard, and !rsp_active_q
+  //   - New demand read: ready when array is free (normal S0) OR Zero-HOL Prefetch-to-Demand Promotion!
   logic cpu_can_accept_wb0_c;
   logic cpu_can_accept_rd_c;
+  logic cpu_pref_promote_ok_c;
+  logic cpu_pref_promote_fire_c;
 
   assign cpu_can_accept_wb0_c = !wb_in_active_q && !wb_in_pending_q &&
                                 !(s1_valid_q && (s1_kind_q == S1_WB_IN)) &&
@@ -543,22 +635,27 @@ module vela_l2cache #(
                                 !wb_in_active_q && !wb_in_pending_q &&
                                 !rsp_active_q && !cpu_line_hazard_c;
 
-  assign cpu_req_ready_o   = wb_in_active_q ? 1'b1
-                           : (cpu_req_i.we ? cpu_can_accept_wb0_c : cpu_can_accept_rd_c);
+  assign cpu_pref_promote_ok_c   = CFG_L2_BOP_V2 && !wb_in_active_q && !snoop_req_i.valid &&
+                                   (snp_st_q == SNP_IDLE) && cpu_pref_match_c &&
+                                   !cpu_other_hazard_c && is_addr_ram(cpu_req_i.addr);
 
-  assign cpu_rd_s0_start_c = cpu_req_i.valid && !cpu_req_i.we && cpu_can_accept_rd_c;
+  assign cpu_req_ready_o         = wb_in_active_q ? 1'b1
+                                 : (cpu_req_i.we ? cpu_can_accept_wb0_c : (cpu_can_accept_rd_c || cpu_pref_promote_ok_c));
+
+  assign cpu_rd_s0_start_c       = cpu_req_i.valid && !cpu_req_i.we && cpu_can_accept_rd_c;
+  assign cpu_pref_promote_fire_c = cpu_req_i.valid && !cpu_req_i.we && cpu_pref_promote_ok_c;
 
   assign pref_s0_start_c   = CFG_L2_BOP && !array_busy_c && !snoop_req_i.valid &&
                              !mshr_drain_pend_c &&
                              !wb_in_active_q && !wb_in_pending_q &&
                              !(cpu_req_i.valid && !cpu_req_i.we) &&
-                             bop_pref_pend_q && !pref_line_hazard_c &&
+                             bop_pq_head_v_c && !pref_line_hazard_c &&
                              (free_mshr_cnt_c >= {{(MSHR_CNT_W-2){1'b0}}, 2'd2});
 
   assign snoop_req_ready_o = snp_start_c;
 
   // ==========================================================================
-  // 7. Per-Way Synchronous 1D Tag & Data Arrays (Unreset for Fast Simulation)
+  // 7. Per-Way Synchronous 1D Tag & Data Arrays (Unreset for Fast Sim / SRAM)
   // ==========================================================================
   logic [WAYS-1:0][TAG_W-1:0] tag_rdata_c;
   logic [WAYS-1:0][127:0]     data_rdata_c;
@@ -572,7 +669,7 @@ module vela_l2cache #(
   assign tag_rd_set_c       = snp_start_c       ? snoop_req_i.paddr[LINE_OFF_W + IDX_W - 1 : LINE_OFF_W]
                             : wb_s0_start_c     ? wb_in_addr_q[LINE_OFF_W + IDX_W - 1 : LINE_OFF_W]
                             : cpu_rd_s0_start_c ? cpu_req_i.addr[LINE_OFF_W + IDX_W - 1 : LINE_OFF_W]
-                            : bop_pref_line_q[IDX_W-1:0];
+                            : bop_pq_head_line_c[IDX_W-1:0];
 
   assign inst_tag_wr_fire_c = inst_active_q && (inst_beat_q == LAST_BEAT);
   assign wb_tag_wr_fire_c   = wb_wr_active_q && wb_wr_is_miss_q && (wb_wr_beat_q == LAST_BEAT);
@@ -853,19 +950,36 @@ module vela_l2cache #(
   end
 
   // ==========================================================================
-  // 9. BOP Training & Candidate Prefetch Signals
+  // 9. BOP Training, Fill-Time Timely RR Insertion & Candidate Prefetch Queue
   // ==========================================================================
+  logic                   bop_s1_train_fire_c;
+  logic                   bop_prom_train_fire_c;
   logic                   bop_train_fire_c;
   logic [LINE_ADDR_W-1:0] bop_train_line_c;
-  logic                   bop_rr_hit_c;
-  logic [4:0]             bop_cur_cand_c;
-  logic                   bop_cand_neg_c;
-  logic [3:0]             bop_cand_mag_c;
-  logic [LINE_ADDR_W-1:0] bop_test_line_c;
-  logic [BOP_RR_BITS-1:0] bop_test_rr_idx_c;
-  logic [BOP_RR_TAG_W-1:0] bop_test_rr_tag_c;
+  logic [3:0]             bop_test_idx0_c;
+  logic [3:0]             bop_test_idx1_c;
+  logic [5:0]             bop_cur_cand0_c;
+  logic [5:0]             bop_cur_cand1_c;
+  logic                   bop_cand0_neg_c;
+  logic [4:0]             bop_cand0_mag_c;
+  logic                   bop_cand1_neg_c;
+  logic [4:0]             bop_cand1_mag_c;
+  logic [LINE_ADDR_W-1:0] bop_test_line0_c;
+  logic [LINE_ADDR_W-1:0] bop_test_line1_c;
+  logic [BOP_RR_BITS-1:0] bop_test_rr_idx0_c;
+  logic [BOP_RR_TAG_W-1:0] bop_test_rr_tag0_c;
+  logic [BOP_RR_BITS-1:0] bop_test_rr_idx1_c;
+  logic [BOP_RR_TAG_W-1:0] bop_test_rr_tag1_c;
+  logic                   bop_rr_hit0_c;
+  logic                   bop_rr_hit1_c;
+
+  // True Michaud HPCA'16 Delayed Fill-Time RR Table Insertion (CFG_L2_BOP_V2)
+  logic                   bop_rr_wr_fire_c;
+  logic [LINE_ADDR_W-1:0] bop_rr_wr_line_c;
+  logic [LINE_ADDR_W-1:0] inst_fill_line_c;
 
   // Trigger BOP training on Demand L2 Miss (RAM only) OR First Hit to Prefetched Line
+  // (plus Zero-HOL Promotion under CFG_L2_BOP_V2; filters out PTW id=9, keeps D$ and I$)
   logic s1_cpu_rd_miss_alloc_c;
   logic s1_cpu_rd_hit_c;
   logic s1_wb_full_strb_c;
@@ -909,30 +1023,97 @@ module vela_l2cache #(
   assign inst_done_c             = inst_active_q  && (inst_beat_q  == LAST_BEAT);
   assign snp_lookup_hit_c        = (snp_st_q == SNP_LOOKUP) && snp_hit_c && (snp_op_q != SNOOP_NONE);
 
-  assign bop_train_fire_c = CFG_L2_BOP && s1_is_ram_c &&
-                            (s1_cpu_rd_miss_alloc_c || (s1_cpu_rd_hit_c && s1_hit_pref_c));
-  assign bop_train_line_c = s1_line_c;
+  assign bop_s1_train_fire_c   = CFG_L2_BOP && s1_is_ram_c &&
+                                 (s1_cpu_rd_miss_alloc_c || (s1_cpu_rd_hit_c && s1_hit_pref_c)) &&
+                                 (!CFG_L2_BOP_V2 || (s1_id_q != 4'd9));
+  assign bop_prom_train_fire_c = CFG_L2_BOP && CFG_L2_BOP_V2 &&
+                                 cpu_pref_promote_fire_c && (cpu_req_i.id != 4'd9);
+  assign bop_train_fire_c      = bop_s1_train_fire_c || bop_prom_train_fire_c;
+  assign bop_train_line_c      = bop_s1_train_fire_c ? s1_line_c : cpu_req_line_c;
 
-  assign bop_cur_cand_c   = bop_cand_off(bop_test_idx_q);
-  assign bop_cand_neg_c   = bop_cur_cand_c[4];
-  assign bop_cand_mag_c   = bop_cur_cand_c[3:0];
+  assign inst_fill_line_c      = {inst_cur_mshr_c.tag, inst_cur_mshr_c.set_idx};
+  assign bop_rr_wr_fire_c      = CFG_L2_BOP_V2
+                               ? (CFG_L2_BOP && inst_done_c && !inst_cur_mshr_c.is_rfo_wb &&
+                                  !inst_cur_mshr_c.is_bootrom &&
+                                  (inst_cur_mshr_c.is_pref || (inst_cur_mshr_c.req_id != 4'd9)))
+                               : (CFG_L2_BOP && bop_train_fire_c);
+  assign bop_rr_wr_line_c      = CFG_L2_BOP_V2
+                               ? ((inst_cur_mshr_c.is_pref && bop_best_valid_q)
+                                  ? line_add_off(inst_fill_line_c, ~bop_best_neg_q, bop_best_mag_q)
+                                  : inst_fill_line_c)
+                               : bop_train_line_c;
+
+  assign bop_test_idx0_c    = bop_test_idx_q;
+  assign bop_test_idx1_c    = bop_test_idx_q | 4'd1;
+  assign bop_cur_cand0_c    = bop_cand_off(bop_test_idx0_c);
+  assign bop_cur_cand1_c    = bop_cand_off(bop_test_idx1_c);
+  assign bop_cand0_neg_c    = bop_cur_cand0_c[5];
+  assign bop_cand0_mag_c    = bop_cur_cand0_c[4:0];
+  assign bop_cand1_neg_c    = bop_cur_cand1_c[5];
+  assign bop_cand1_mag_c    = bop_cur_cand1_c[4:0];
   // Check RR for (cur_line - offset): invert neg bit when subtracting offset
-  assign bop_test_line_c  = line_add_off(bop_train_line_c, ~bop_cand_neg_c, bop_cand_mag_c);
-  assign bop_test_rr_idx_c = bop_test_line_c[BOP_RR_BITS-1:0];
-  assign bop_test_rr_tag_c = bop_test_line_c[BOP_RR_BITS + BOP_RR_TAG_W - 1 : BOP_RR_BITS];
-  assign bop_rr_hit_c      = bop_rr_valid_q[bop_test_rr_idx_c] &&
-                             (bop_rr_tag_q[bop_test_rr_idx_c] == bop_test_rr_tag_c);
+  assign bop_test_line0_c   = line_add_off(bop_train_line_c, ~bop_cand0_neg_c, bop_cand0_mag_c);
+  assign bop_test_line1_c   = line_add_off(bop_train_line_c, ~bop_cand1_neg_c, bop_cand1_mag_c);
+  assign bop_test_rr_idx0_c = bop_rr_idx(bop_test_line0_c[19:0]);
+  assign bop_test_rr_tag0_c = bop_rr_tag(bop_test_line0_c[22:6]);
+  assign bop_test_rr_idx1_c = bop_rr_idx(bop_test_line1_c[19:0]);
+  assign bop_test_rr_tag1_c = bop_rr_tag(bop_test_line1_c[22:6]);
+  assign bop_rr_hit0_c      = bop_rr_valid_q[bop_test_rr_idx0_c]
+                            ? (bop_rr_tag_q[bop_test_rr_idx0_c] == bop_test_rr_tag0_c)
+                            : 1'b0;
+  assign bop_rr_hit1_c      = (CFG_L2_BOP_V2 && bop_rr_valid_q[bop_test_rr_idx1_c])
+                            ? (bop_rr_tag_q[bop_test_rr_idx1_c] == bop_test_rr_tag1_c)
+                            : 1'b0;
 
-  // Next prefetch target computation (with strict 4 KiB page + RAM-only guard)
+  // Next prefetch target computation (Degree-1 + Adaptive Degree-2, strict 4 KiB page + RAM-only + Dedup)
   logic                   bop_gen_pref_ok_c;
-  logic [LINE_ADDR_W-1:0] bop_gen_pref_line_c;
-  logic [VELA_PADDR_W-1:0]  bop_gen_pref_pa_c;
+  logic [LINE_ADDR_W-1:0] bop_gen_pref1_line_c;
+  logic [VELA_PADDR_W-1:0]  bop_gen_pref1_pa_c;
+  logic                   bop_gen_pref2_ok_c;
+  logic [LINE_ADDR_W-1:0] bop_gen_pref2_line_c;
+  logic [VELA_PADDR_W-1:0]  bop_gen_pref2_pa_c;
+  logic                   bop_gen1_dup_c;
+  logic                   bop_gen2_dup_c;
+  logic                   bop_pq_pop_c;
 
-  assign bop_gen_pref_line_c = line_add_off(bop_train_line_c, bop_best_neg_q, bop_best_mag_q);
-  assign bop_gen_pref_pa_c   = {bop_gen_pref_line_c, {LINE_OFF_W{1'b0}}};
-  assign bop_gen_pref_ok_c   = bop_train_fire_c && bop_best_valid_q &&
-                               line_sub_off_same_page(bop_train_line_c[5:0], bop_best_neg_q, bop_best_mag_q) &&
-                               is_addr_ram(bop_gen_pref_pa_c);
+  assign bop_gen_pref1_line_c = line_add_off(bop_train_line_c, bop_best_neg_q, bop_best_mag_q);
+  assign bop_gen_pref1_pa_c   = {bop_gen_pref1_line_c, {LINE_OFF_W{1'b0}}};
+  assign bop_gen_pref_ok_c    = bop_train_fire_c && bop_best_valid_q &&
+                                line_sub_off_same_page(bop_train_line_c[5:0], bop_best_neg_q, bop_best_mag_q) &&
+                                is_addr_ram(bop_gen_pref1_pa_c);
+
+  assign bop_gen_pref2_line_c = line_add_off(bop_gen_pref1_line_c, bop_best_neg_q, bop_best_mag_q);
+  assign bop_gen_pref2_pa_c   = {bop_gen_pref2_line_c, {LINE_OFF_W{1'b0}}};
+  assign bop_gen_pref2_ok_c   = CFG_L2_BOP_V2 && bop_gen_pref_ok_c &&
+                                (bop_best_score_q >= 5'd9) &&
+                                (free_mshr_cnt_c >= BOP_DEG2_MIN_FREE) &&
+                                line_sub_off_same_page(bop_gen_pref1_line_c[5:0], bop_best_neg_q, bop_best_mag_q) &&
+                                is_addr_ram(bop_gen_pref2_pa_c);
+
+  assign bop_pq_pop_c = pref_s0_start_c || (CFG_L2_BOP_V2 && bop_pq_head_v_c && pref_line_hazard_c);
+
+  always_comb begin
+    bop_gen1_dup_c = 1'b0;
+    bop_gen2_dup_c = 1'b0;
+    if (CFG_L2_BOP_V2) begin
+      for (int p = 0; p < BOP_PQ_DEPTH; p++) begin
+        if (bop_pq_valid_q[p] && !(bop_pq_pop_c && (bop_pq_head_q == p[1:0]))) begin
+          if (bop_pq_line_q[p] == bop_gen_pref1_line_c) bop_gen1_dup_c = 1'b1;
+          if (bop_pq_line_q[p] == bop_gen_pref2_line_c) bop_gen2_dup_c = 1'b1;
+        end
+      end
+      for (int m = 0; m < MSHR_NUM; m++) begin
+        if (mshr_q[m].state != MSHR_FREE) begin
+          if ({mshr_q[m].tag, mshr_q[m].set_idx} == bop_gen_pref1_line_c) bop_gen1_dup_c = 1'b1;
+          if ({mshr_q[m].tag, mshr_q[m].set_idx} == bop_gen_pref2_line_c) bop_gen2_dup_c = 1'b1;
+        end
+      end
+      if (ev_st_q != EV_IDLE) begin
+        if (ev_line_c == bop_gen_pref1_line_c) bop_gen1_dup_c = 1'b1;
+        if (ev_line_c == bop_gen_pref2_line_c) bop_gen2_dup_c = 1'b1;
+      end
+    end
+  end
 
   // ==========================================================================
   // 10. Output Drivers: cpu_rsp_o, mem_req_o, snoop_rsp_o
@@ -1073,16 +1254,15 @@ module vela_l2cache #(
       end
     end
 
-    // E. BOP RR Table Tag Write (unreset)
-    if (bop_train_fire_c) begin
-      bop_rr_tag_q[bop_train_line_c[BOP_RR_BITS-1:0]] <=
-        bop_train_line_c[BOP_RR_BITS + BOP_RR_TAG_W - 1 : BOP_RR_BITS];
+    // E. BOP RR Table Tag Write (unreset; Delayed Fill-Time under CFG_L2_BOP_V2)
+    if (bop_rr_wr_fire_c) begin
+      bop_rr_tag_q[bop_rr_idx(bop_rr_wr_line_c[19:0])] <= bop_rr_tag(bop_rr_wr_line_c[22:6]);
     end
 
     // F. Unreset Per-Set Metadata Arrays (always gated by valid_q / set_touched_q)
     if (s1_cpu_rd_hit_c) begin
       logic use_bip_ph;
-      if (s1_id_q == 4'd8) begin
+      if (is_ic_id(s1_id_q)) begin
         l1_i_pres_q[s1_set_c][s1_hit_way_c] <= 1'b1;
       end else if (s1_id_q[3] == 1'b0) begin
         l1_d_pres_q[s1_set_c][s1_hit_way_c] <= 1'b1;
@@ -1172,7 +1352,7 @@ module vela_l2cache #(
       mesi_q[inst_cur_mshr_c.set_idx][inst_cur_mshr_c.way*2 +: 2] <= new_mesi;
 
       l1_i_pres_q[inst_cur_mshr_c.set_idx][inst_cur_mshr_c.way] <=
-        (!inst_cur_mshr_c.is_pref && !inst_cur_mshr_c.is_rfo_wb && (inst_cur_mshr_c.req_id == 4'd8));
+        (!inst_cur_mshr_c.is_pref && !inst_cur_mshr_c.is_rfo_wb && is_ic_id(inst_cur_mshr_c.req_id));
       l1_d_pres_q[inst_cur_mshr_c.set_idx][inst_cur_mshr_c.way] <=
         (!inst_cur_mshr_c.is_pref && !inst_cur_mshr_c.is_rfo_wb && (inst_cur_mshr_c.req_id[3] == 1'b0));
       pref_flag_q[inst_cur_mshr_c.set_idx][inst_cur_mshr_c.way] <= inst_cur_mshr_c.is_pref;
@@ -1308,9 +1488,15 @@ module vela_l2cache #(
       bop_round_q      <= 7'd0;
       bop_best_valid_q <= 1'b0;
       bop_best_neg_q   <= 1'b0;
-      bop_best_mag_q   <= 4'd0;
-      bop_pref_pend_q  <= 1'b0;
-      bop_pref_line_q  <= {LINE_ADDR_W{1'b0}};
+      bop_best_mag_q   <= 5'd0;
+      bop_best_score_q <= 5'd0;
+      bop_pq_valid_q   <= {BOP_PQ_DEPTH{1'b0}};
+      for (int p = 0; p < BOP_PQ_DEPTH; p++) begin
+        bop_pq_line_q[p] <= {LINE_ADDR_W{1'b0}};
+      end
+      bop_pq_head_q    <= 2'd0;
+      bop_pq_tail_q    <= 2'd0;
+      bop_pq_cnt_q     <= 3'd0;
 
       cnt_hit_q        <= 32'd0;
       cnt_miss_q       <= 32'd0;
@@ -1370,10 +1556,24 @@ module vela_l2cache #(
       end else if (pref_s0_start_c) begin
         s1_valid_q      <= 1'b1;
         s1_kind_q       <= S1_PREF;
-        s1_paddr_q      <= {bop_pref_line_q, {LINE_OFF_W{1'b0}}};
+        s1_paddr_q      <= {bop_pq_head_line_c, {LINE_OFF_W{1'b0}}};
         s1_id_q         <= 4'd0;
         s1_burst_q      <= 1'b1;
-        bop_pref_pend_q <= 1'b0;
+      end
+
+      // Zero-HOL Prefetch-to-Demand Promotion (CFG_L2_BOP_V2):
+      // Convert matching in-flight BOP prefetch MSHR directly into demand read without stalling CPU!
+      if (cpu_pref_promote_fire_c) begin
+        for (int m = 0; m < MSHR_NUM; m++) begin
+          if (cpu_pref_match_idx_c == m[MSHR_W-1:0]) begin
+            mshr_q[m].is_pref <= 1'b0;
+            mshr_q[m].req_id  <= cpu_req_i.id;
+            mshr_q[m].burst   <= cpu_req_i.burst;
+            mshr_q[m].qword   <= cpu_req_i.addr[LINE_OFF_W-1:4];
+          end
+        end
+        cnt_hit_q      <= cnt_hit_q + 32'd1;
+        cnt_pref_hit_q <= cnt_pref_hit_q + 32'd1;
       end
 
       // ----------------------------------------------------------------------
@@ -1874,36 +2074,49 @@ module vela_l2cache #(
       endcase
 
       // ----------------------------------------------------------------------
-      // J. Best-Offset Hardware Prefetcher (BOP: RR Table, Scoring, Offset Select)
+      // J. Best-Offset Hardware Prefetcher (BOP / M15 Timely BOP v2)
       // ----------------------------------------------------------------------
+      // 1. RR Table Valid Write (Fill-Time under CFG_L2_BOP_V2; Train-Time under V1)
+      if (bop_rr_wr_fire_c) begin
+        bop_rr_valid_q[bop_rr_idx(bop_rr_wr_line_c[19:0])] <= 1'b1;
+      end
+
+      // 2. Parallel 2-Offset Scoring & Adaptive Offset Selection
       if (CFG_L2_BOP && bop_train_fire_c) begin
-        logic [4:0] cur_sc_next;
+        logic [4:0] cur_sc0_next;
+        logic [4:0] cur_sc1_next;
         logic       hit_max_sc;
         logic       end_of_round;
         logic       end_of_phase;
         logic [4:0] max_sc;
         logic [3:0] max_idx;
-        logic [4:0] best_enc;
+        logic [5:0] best_enc;
 
-        // 1. Insert current line into 64-entry RR table
-        bop_rr_valid_q[bop_train_line_c[BOP_RR_BITS-1:0]] <= 1'b1;
-
-        // 2. Score current candidate offset
-        cur_sc_next = bop_score_q[bop_test_idx_q] + (bop_rr_hit_c ? 5'd1 : 5'd0);
-        hit_max_sc  = bop_rr_hit_c && (cur_sc_next >= BOP_SCORE_MAX);
-        end_of_round = (bop_test_idx_q == 4'd11);
+        cur_sc0_next = bop_score_q[bop_test_idx0_c] + (bop_rr_hit0_c ? 5'd1 : 5'd0);
+        cur_sc1_next = bop_score_q[bop_test_idx1_c] + (bop_rr_hit1_c ? 5'd1 : 5'd0);
+        hit_max_sc   = (bop_rr_hit0_c && (cur_sc0_next >= BOP_SCORE_MAX)) ||
+                       (CFG_L2_BOP_V2 && bop_rr_hit1_c && (cur_sc1_next >= BOP_SCORE_MAX));
+        end_of_round = CFG_L2_BOP_V2 ? (bop_test_idx_q == 4'd14) : (bop_test_idx_q == 4'd11);
         end_of_phase = hit_max_sc || (end_of_round && ((bop_round_q + 7'd1) >= BOP_MAX_ROUNDS));
 
         if (end_of_phase) begin
-          // Pick highest-scoring offset (with cur_sc_next accounted for)
+          // Pick highest-scoring offset (with cur_sc0_next/cur_sc1_next accounted for)
           max_sc  = 5'd0;
           max_idx = 4'd0;
           for (int i = 0; i < BOP_OFF_NUM; i++) begin
             logic [4:0] sc_i;
-            sc_i = (i[3:0] == bop_test_idx_q) ? cur_sc_next : bop_score_q[i];
-            if (sc_i > max_sc) begin
-              max_sc  = sc_i;
-              max_idx = i[3:0];
+            if (CFG_L2_BOP_V2 || (i < 12)) begin
+              if (i[3:0] == bop_test_idx0_c) begin
+                sc_i = cur_sc0_next;
+              end else if (CFG_L2_BOP_V2 && (i[3:0] == bop_test_idx1_c)) begin
+                sc_i = cur_sc1_next;
+              end else begin
+                sc_i = bop_score_q[i];
+              end
+              if (sc_i > max_sc) begin
+                max_sc  = sc_i;
+                max_idx = i[3:0];
+              end
             end
             bop_score_q[i] <= 5'd0;
           end
@@ -1911,33 +2124,83 @@ module vela_l2cache #(
           best_enc = bop_cand_off(max_idx);
           if (max_sc >= BOP_SCORE_BAD) begin
             bop_best_valid_q <= 1'b1;
-            bop_best_neg_q   <= best_enc[4];
-            bop_best_mag_q   <= best_enc[3:0];
+            bop_best_neg_q   <= best_enc[5];
+            bop_best_mag_q   <= best_enc[4:0];
+            bop_best_score_q <= max_sc;
           end else begin
             // Adaptive bad-prefetch throttling: disable prefetcher when max_sc < 4
             bop_best_valid_q <= 1'b0;
             bop_best_neg_q   <= 1'b0;
-            bop_best_mag_q   <= 4'd0;
+            bop_best_mag_q   <= 5'd0;
+            bop_best_score_q <= 5'd0;
           end
 
           bop_test_idx_q <= 4'd0;
           bop_round_q    <= 7'd0;
         end else begin
-          if (bop_rr_hit_c) begin
-            bop_score_q[bop_test_idx_q] <= cur_sc_next;
+          if (bop_rr_hit0_c) begin
+            bop_score_q[bop_test_idx0_c] <= cur_sc0_next;
+          end
+          if (CFG_L2_BOP_V2 && bop_rr_hit1_c) begin
+            bop_score_q[bop_test_idx1_c] <= cur_sc1_next;
           end
           if (end_of_round) begin
             bop_test_idx_q <= 4'd0;
             bop_round_q    <= bop_round_q + 7'd1;
           end else begin
-            bop_test_idx_q <= bop_test_idx_q + 4'd1;
+            bop_test_idx_q <= bop_test_idx_q + (CFG_L2_BOP_V2 ? 4'd2 : 4'd1);
           end
         end
+      end
 
-        // 3. Queue background prefetch if best offset is active, same 4 KiB page, and in RAM
-        if (bop_gen_pref_ok_c) begin
-          bop_pref_pend_q <= 1'b1;
-          bop_pref_line_q <= bop_gen_pref_line_c;
+      // 3. 4-Entry Deduplicated L2 Prefetch Queue (Pop on S0 Launch or Auto-Drop; Push Deg-1/Deg-2)
+      if (CFG_L2_BOP) begin
+        if (CFG_L2_BOP_V2) begin
+          logic [2:0] cnt_after_pop;
+          logic       push1_ok;
+          logic       push2_ok;
+          logic [1:0] tail0;
+          logic [1:0] tail1;
+
+          cnt_after_pop = bop_pq_cnt_q - {2'd0, bop_pq_pop_c};
+          if (bop_pq_pop_c) begin
+            bop_pq_valid_q[bop_pq_head_q] <= 1'b0;
+            bop_pq_head_q                 <= bop_pq_head_q + 2'd1;
+          end
+
+          push1_ok = bop_gen_pref_ok_c && !bop_gen1_dup_c && (cnt_after_pop < 3'd4);
+          push2_ok = bop_gen_pref2_ok_c && !bop_gen2_dup_c &&
+                     ((cnt_after_pop + {2'd0, push1_ok}) < 3'd4);
+          tail0    = bop_pq_tail_q;
+          tail1    = bop_pq_tail_q + {1'b0, push1_ok};
+
+          if (push1_ok) begin
+            bop_pq_valid_q[tail0] <= 1'b1;
+            bop_pq_line_q[tail0]  <= bop_gen_pref1_line_c;
+          end
+          if (push2_ok) begin
+            bop_pq_valid_q[tail1] <= 1'b1;
+            bop_pq_line_q[tail1]  <= bop_gen_pref2_line_c;
+          end
+          if (push1_ok || push2_ok) begin
+            bop_pq_tail_q <= bop_pq_tail_q + {1'b0, push1_ok} + {1'b0, push2_ok};
+          end
+          if (bop_pq_pop_c || push1_ok || push2_ok) begin
+            bop_pq_cnt_q <= cnt_after_pop + {2'd0, push1_ok} + {2'd0, push2_ok};
+          end
+        end else begin
+          // Legacy V1 1-entry overwrite buffer
+          if (pref_s0_start_c) begin
+            bop_pq_valid_q[0] <= 1'b0;
+            bop_pq_cnt_q      <= 3'd0;
+          end
+          if (bop_gen_pref_ok_c) begin
+            bop_pq_valid_q[0] <= 1'b1;
+            bop_pq_line_q[0]  <= bop_gen_pref1_line_c;
+            bop_pq_head_q     <= 2'd0;
+            bop_pq_tail_q     <= 2'd1;
+            bop_pq_cnt_q      <= 3'd1;
+          end
         end
       end
     end
@@ -1946,5 +2209,7 @@ module vela_l2cache #(
   wire unused_l2_ok = (^cpu_req_i.addr[3:0]) ^ (^s1_paddr_q[3:0]) ^ (^snoop_req_i.paddr[5:0]) ^
                       (^snp_paddr_q[5:0]) ^ (^wb_in_addr_q[5:0]) ^ (^s1_hit_mesi_c) ^
                       (^wb_wait_mshr_c) ^ (^rd_req_mshr_c) ^ (^active_rd_mshr_c) ^ (^inst_pick_mshr_c) ^ (^inst_cur_mshr_c) ^
-                      (^bop_test_line_c[LINE_ADDR_W-1:BOP_RR_BITS+BOP_RR_TAG_W]);
+                      (^bop_test_line0_c[LINE_ADDR_W-1:BOP_RR_BITS+BOP_RR_TAG_W]) ^
+                      (^bop_test_line1_c[LINE_ADDR_W-1:BOP_RR_BITS+BOP_RR_TAG_W]) ^
+                      (^bop_rr_wr_line_c[LINE_ADDR_W-1:BOP_RR_BITS+BOP_RR_TAG_W]);
 endmodule

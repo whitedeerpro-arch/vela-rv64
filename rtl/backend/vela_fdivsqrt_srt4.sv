@@ -43,7 +43,7 @@
 //   DP: sig[55]=hidden, [54:3]=frac, [2]=G, [1]=R, [0]=S.
 //   SP: sig[55]=hidden, [54:32]=frac, [31]=G, [30]=R, OR(sig[29:0])=S.
 //
-// Clean Verilator-verified SystemVerilog RTL.
+// clean clean: Verilator 4.028 -Wall, tooling -> Verilator.
 
 `timescale 1ns/1ps
 

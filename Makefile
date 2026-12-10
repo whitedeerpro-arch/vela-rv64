@@ -95,14 +95,14 @@ sim-cpu:
 	$(VERILATOR) --cc --exe -O2 --output-split 15000 --output-split-cfuncs 500 -Wall -I$(INC_DIR) --Mdir build/sim_cpu --top-module vela_cpu_top \
 		$(RTL_CPU_TOP) $(ROOT_DIR)/dv/verilator/tb_cpu_diff.cpp \
 		-CFLAGS "-std=c++17 -O1 -frounding-math -fno-fast-math" -LDFLAGS "-lm"
-	$(MAKE) -j $(JOBS) -C build/sim_cpu -f Vvela_cpu_top.mk Vvela_cpu_top
+	$(MAKE) -j $(JOBS) VM_PARALLEL_BUILDS=1 -C build/sim_cpu -f Vvela_cpu_top.mk Vvela_cpu_top
 
 sim-soc:
 	mkdir -p build/sim_soc
 	$(VERILATOR) --cc --exe -O2 --output-split 15000 --output-split-cfuncs 500 -Wall -I$(INC_DIR) --Mdir build/sim_soc --top-module vela_soc_top \
 		$(RTL_SOC_TOP) $(ROOT_DIR)/dv/verilator/tb_soc_bench.cpp \
 		-CFLAGS "$(SIM_SOC_CFLAGS)" -LDFLAGS "$(SIM_SOC_LDFLAGS)"
-	$(MAKE) -j $(JOBS) -C build/sim_soc -f Vvela_soc_top.mk Vvela_soc_top
+	$(MAKE) -j $(JOBS) VM_PARALLEL_BUILDS=1 -C build/sim_soc -f Vvela_soc_top.mk Vvela_soc_top
 
 build-m1-tests:
 	mkdir -p build/tests
@@ -134,6 +134,8 @@ test-m2: sim-soc build-m1-tests
 	$(RISCV_PREFIX)objcopy -O binary build/tests/bench_h2p_frontier.elf build/tests/bench_h2p_frontier.bin
 	$(RISCV_PREFIX)gcc -O2 -mcmodel=medany -march=$(RV64_MARCH) -mabi=lp64 -nostdlib -nostartfiles -T dv/tests/link.ld dv/tests/crt0.S dv/tests/bench_l2_cache_stress.c -o build/tests/bench_l2_cache_stress.elf
 	$(RISCV_PREFIX)objcopy -O binary build/tests/bench_l2_cache_stress.elf build/tests/bench_l2_cache_stress.bin
+	$(RISCV_PREFIX)gcc -O2 -mcmodel=medany -march=$(RV64_MARCH) -mabi=lp64 -nostdlib -nostartfiles -T dv/tests/link.ld dv/tests/crt0.S dv/tests/bench_bpu_large_ftb.c -o build/tests/bench_bpu_large_ftb.elf
+	$(RISCV_PREFIX)objcopy -O binary build/tests/bench_bpu_large_ftb.elf build/tests/bench_bpu_large_ftb.bin
 	./build/sim_soc/Vvela_soc_top build/tests/rv64imacbk_compliance.bin
 	./build/sim_soc/Vvela_soc_top build/tests/ooo_stress.bin
 	./build/sim_soc/Vvela_soc_top build/tests/crypto_bench.bin
@@ -144,6 +146,7 @@ test-m2: sim-soc build-m1-tests
 	./build/sim_soc/Vvela_soc_top build/tests/bench_coremark_mini.bin
 	./build/sim_soc/Vvela_soc_top build/tests/bench_h2p_frontier.bin
 	./build/sim_soc/Vvela_soc_top build/tests/bench_l2_cache_stress.bin
+	./build/sim_soc/Vvela_soc_top build/tests/bench_bpu_large_ftb.bin
 
 test-m3: sim-soc
 	mkdir -p build/tests

@@ -7,7 +7,7 @@
 // A single O(log2 N) prefix tree produces BOTH results (compound adder), which the
 // FPU uses for: two's-complement negation-free magnitude select (x+~y vs x+~y+1),
 // rounding increment pre-computation and carry-select upper halves.
-// Written as constant-bound loops over local vectors to preserve an explicit O(log2 N)
+// Written as constant-bound loops over local vectors so that tooling -> tooling/ABC keeps the
 // log-depth prefix structure (behavioral `+` maps to a ripple chain on this flow).
 
 `timescale 1ns/1ps

@@ -14,26 +14,24 @@ module vela_age_select #(
   output logic [ENTRIES-1:0]              grant_oh_o,
   output logic [IDX_W-1:0]                grant_idx_o
 );
-  logic [ENTRIES-1:0] older_ready_exists;
+  logic [ENTRIES-1:0]              older_ready_exists;
+  logic [ENTRIES-1:0][ENTRIES-1:0] older_mask;
 
   always_comb begin
-    valid_o     = 1'b0;
-    grant_oh_o  = {ENTRIES{1'b0}};
-    grant_idx_o = {IDX_W{1'b0}};
     for (int i = 0; i < ENTRIES; i++) begin
-      older_ready_exists[i] = 1'b0;
       for (int j = 0; j < ENTRIES; j++) begin
-        if ((j != i) && ready_i[j] && age_i[j][i]) begin
-          older_ready_exists[i] = 1'b1;
-        end
+        older_mask[i][j] = (j != i) ? (ready_i[j] & age_i[j][i]) : 1'b0;
       end
-      grant_oh_o[i] = ready_i[i] & ~older_ready_exists[i];
+      older_ready_exists[i] = |older_mask[i];
+      grant_oh_o[i]         = ready_i[i] & ~older_ready_exists[i];
     end
-    for (int i = 0; i < ENTRIES; i++) begin
-      if (grant_oh_o[i]) begin
-        valid_o     = 1'b1;
-        grant_idx_o = i[IDX_W-1:0];
+    valid_o = |grant_oh_o;
+    for (int b = 0; b < IDX_W; b++) begin
+      logic [ENTRIES-1:0] bit_mask;
+      for (int i = 0; i < ENTRIES; i++) begin
+        bit_mask[i] = i[b] ? grant_oh_o[i] : 1'b0;
       end
+      grant_idx_o[b] = |bit_mask;
     end
   end
 endmodule

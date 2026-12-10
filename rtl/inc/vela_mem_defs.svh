@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Vela-RV64 Memory, Translation (Sv39), Cache (64B Line) & Bus Contracts
-// Flat packed structs for Verilator-clean SystemVerilog RTL.
+// Flat packed structs for clean SystemVerilog RTL.
 
 `ifndef VELA_MEM_DEFS_SVH
 `define VELA_MEM_DEFS_SVH
@@ -126,17 +126,27 @@ typedef struct packed {
   logic                    agu_uw;      // 1 = zero-extend idx[31:0] (.UW Zba ops)
 } mem_issue_t;
 
+// M17D1: Dedicated Zero-AGU-Contention Store-Data-Only (STD) Channel
+typedef struct packed {
+  logic                    valid;
+  logic [VELA_XLEN-1:0]      store_val;   // rs2 (Int GPR or FP FPR for FSW/FSD)
+  logic [VELA_ROB_W-1:0]     rob_idx;
+  logic [VELA_SQ_W-1:0]      sq_idx;
+  logic [VELA_BR_MASK_W-1:0] br_dep_mask;
+} mem_std_t;
+
 typedef struct packed {
   logic                    valid;
   logic                    is_load;
   logic                    is_store;
   logic [VELA_ROB_W-1:0]     rob_idx;
   logic [VELA_BR_MASK_W-1:0] br_dep_mask;
+  logic [7:0]              pc_idx;      // PC[9:2] for Store Sets (SSIT+LFST)
 } mem_alloc_t;
 
 // ============================================================================
 // 5. Coherence-Ready L2 MESI & External Snoop/Probe Contracts (TileLink-C/ACE)
-//    Prepared for future multi-core cluster integration.
+//    Prepared for future multi-core multi-core cluster integration.
 // ============================================================================
 typedef enum logic [1:0] {
   L2_MESI_I = 2'd0,  // Invalid

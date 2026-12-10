@@ -7,7 +7,7 @@
 //   (DIV_IDLE -> DIV_NORM) + Parallel Radix-4 (1D/2D/3D) 66-bit Kogge-Stone
 //   divider (2 bits/cycle, zero serial subtractors, exact RISC-V div-by-0 &
 //   signed overflow semantics).
-// - Clean Verilator-verified SystemVerilog RTL.
+// - clean Clean (Verilator 4.028 -Wall, Verilator -> Verilator, simulation).
 
 `timescale 1ns/1ps
 `include "vela_defs.svh"
@@ -539,7 +539,7 @@ module vela_mdu64 #(
   end
 
   // --------------------------------------------------------------------------
-  // 4. Unreset Payload Datapath Registers (Low-Fanout Reset Architecture)
+  // 4. Unreset Payload Datapath Registers (Compact compact DFFs)
   // --------------------------------------------------------------------------
   always_ff @(posedge clk_i) begin
     // MUL S1
